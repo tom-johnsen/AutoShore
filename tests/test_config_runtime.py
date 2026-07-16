@@ -1,0 +1,225 @@
+"""Configuration loading and live-reload tests without GX D-Bus libraries."""
+from __future__ import annotations
+
+import importlib.util
+import sys
+import tempfile
+import types
+import unittest
+from collections import defaultdict
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+SOURCE_PATH = PROJECT_ROOT / "src" / "autoshore.py"
+CONFIG_TEXT = """\
+Global_Enable: True
+Use_External_Battery_Soc: Auto
+SoC_Percentage_Connect_Under: 80
+SoC_Percentage_Disconnect_Over: 90
+Nord_Pool_Query_Time_UTC: 1500
+Nord_Pool_Poll_Interval_On_Error: 30m
+Nord_Pool_Poll_Tries_Before_Bail: 10
+Nord_Pool_Zone: NO3
+Nord_Pool_Currency: NOK
+Nord_Pool_Price_Threshold_Per_MWh: 300
+Nord_Pool_Connect_Before_Offset_Seconds: 5
+Nord_Pool_Disconnect_Before_Offset_Seconds: 1
+Local_Time_Zone_Offset_Override:
+"""
+
+
+def load_daemon_module():
+    """Imports the daemon with the GX-only imports replaced by small stubs."""
+    aiohttp = types.ModuleType("aiohttp")
+    aiovelib = types.ModuleType("aiovelib")
+    aiovelib_client = types.ModuleType("aiovelib.client")
+    aiovelib_service = types.ModuleType("aiovelib.service")
+    dbus_fast = types.ModuleType("dbus_fast")
+    dbus_fast_aio = types.ModuleType("dbus_fast.aio")
+    dbus_fast_constants = types.ModuleType("dbus_fast.constants")
+
+    class ValueItem:
+        def __init__(self):
+            self.value = None
+
+        def update(self, value):
+            self.value = value
+
+    class MonitorService:
+        def __init__(self, monitor, name, owner):
+            self.monitor = monitor
+            self.name = name
+            self.owner = owner
+            self.values = defaultdict(ValueItem)
+
+        def get_value(self, path):
+            return self.values[path].value
+
+    class ServiceHandler:
+        pass
+
+    class Item:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    aiovelib_client.Monitor = object
+    aiovelib_client.Service = MonitorService
+    aiovelib_client.ServiceHandler = ServiceHandler
+    aiovelib_service.Service = object
+    aiovelib_service.IntegerItem = Item
+    aiovelib_service.TextItem = Item
+    dbus_fast_aio.MessageBus = object
+    dbus_fast_constants.BusType = types.SimpleNamespace(SYSTEM=object())
+
+    dependencies = {
+        "aiohttp": aiohttp,
+        "aiovelib": aiovelib,
+        "aiovelib.client": aiovelib_client,
+        "aiovelib.service": aiovelib_service,
+        "dbus_fast": dbus_fast,
+        "dbus_fast.aio": dbus_fast_aio,
+        "dbus_fast.constants": dbus_fast_constants,
+    }
+    spec = importlib.util.spec_from_file_location("autoshore_config_test", SOURCE_PATH)
+    module = importlib.util.module_from_spec(spec)
+    dependencies[spec.name] = module
+    with patch.dict(sys.modules, dependencies):
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+        return module
+
+
+autoshore = load_daemon_module()
+
+
+class ConfigRuntimeTest(unittest.TestCase):
+    def write_config(self, directory: Path, text: str = CONFIG_TEXT) -> Path:
+        path = directory / "autoshore.conf"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_invalid_numeric_value_is_config_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = self.write_config(
+                Path(temp_dir),
+                CONFIG_TEXT.replace("Nord_Pool_Price_Threshold_Per_MWh: 300",
+                                    "Nord_Pool_Price_Threshold_Per_MWh: broken"),
+            )
+            with self.assertRaisesRegex(autoshore.ConfigError, "price threshold"):
+                autoshore.Config.load(path)
+
+    def test_missing_external_soc_setting_is_config_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = self.write_config(
+                Path(temp_dir),
+                CONFIG_TEXT.replace("Use_External_Battery_Soc: Auto\n", ""),
+            )
+            with self.assertRaisesRegex(autoshore.ConfigError, "Use_External_Battery_Soc"):
+                autoshore.Config.load(path)
+
+    def test_invalid_startup_config_logs_and_exits_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "missing.conf"
+            with self.assertLogs("autoshore", level="CRITICAL") as logs:
+                with self.assertRaises(SystemExit) as raised:
+                    autoshore.load_initial_config(path)
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn("AutoShore cannot start", logs.output[0])
+
+    def test_runtime_rejects_bad_file_then_applies_valid_replacement(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            directory = Path(temp_dir)
+            path = self.write_config(directory)
+            manager = autoshore.ConfigManager(path, autoshore.Config.load(path))
+            original = manager.config
+
+            path.write_text(
+                CONFIG_TEXT.replace("Nord_Pool_Zone: NO3", "Nord_Pool_Zone: invalid"),
+                encoding="utf-8",
+            )
+            with self.assertLogs("autoshore", level="ERROR"):
+                self.assertIsNone(manager.reload_if_changed())
+            self.assertEqual(manager.config, original)
+
+            path.write_text(
+                CONFIG_TEXT.replace("Nord_Pool_Price_Threshold_Per_MWh: 300",
+                                    "Nord_Pool_Price_Threshold_Per_MWh: 275"),
+                encoding="utf-8",
+            )
+            changed = manager.reload_if_changed()
+            self.assertIsNotNone(changed)
+            self.assertEqual(changed[0], original)
+            self.assertEqual(changed[1].nordpool_price_threshold, 275)
+
+    def test_price_cache_is_namespaced_by_zone_and_currency(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = autoshore.Config.load(self.write_config(Path(temp_dir)))
+            alternate = replace(config, nordpool_zone="NO1", nordpool_currency="EUR")
+            target = autoshore.date(2026, 7, 17)
+            slots = [{"start": "2026-07-17T00:00:00+00:00", "price": 300}]
+
+            with patch.object(autoshore, "DATA_DIR", Path(temp_dir) / "data"):
+                autoshore.save_prices(target, slots, config)
+                self.assertEqual(autoshore.load_cached_prices(target, config), slots)
+                self.assertIsNone(autoshore.load_cached_prices(target, alternate))
+                self.assertNotEqual(
+                    autoshore.price_cache_path(target, config),
+                    autoshore.price_cache_path(target, alternate),
+                )
+
+    def test_control_reload_keeps_gui_override_for_unrelated_file_edit(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = autoshore.Config.load(self.write_config(Path(temp_dir)))
+            control = autoshore.ControlLoop(config, monitor=object(), gui=object())
+            control.set_enabled(False)
+            control._wake.clear()
+
+            replacement = replace(config, nordpool_price_threshold=275)
+            control.apply_config(config, replacement)
+
+            self.assertFalse(control.enabled)
+            self.assertEqual(control.config, replacement)
+            self.assertTrue(control._wake.is_set())
+
+    def test_market_reload_replaces_client_and_wakes_scheduler(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = autoshore.Config.load(self.write_config(Path(temp_dir)))
+            scheduler = autoshore.PriceScheduler(
+                config, autoshore.NordPoolClient(config.nordpool_zone, config.nordpool_currency))
+            replacement = replace(config, nordpool_zone="NO1", nordpool_currency="EUR")
+
+            with patch.object(
+                autoshore.asyncio,
+                "create_task",
+                side_effect=lambda coroutine: coroutine.close(),
+            ) as create_task:
+                scheduler.apply_config(config, replacement)
+
+            create_task.assert_called_once()
+            self.assertEqual(scheduler.client.zone, "NO1")
+            self.assertEqual(scheduler.client.currency, "EUR")
+            self.assertTrue(scheduler._wake.is_set())
+
+    def test_soc_source_auto_prefers_external_and_falls_back_to_vebus(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = autoshore.Config.load(self.write_config(Path(temp_dir)))
+            vebus = autoshore.VebusService(None, "com.victronenergy.vebus.ttyS3", "vebus")
+            battery = autoshore.BatteryService(None, "com.victronenergy.battery.ttyS2", "battery")
+            vebus.values["/Soc"].update(62)
+            battery.values["/Soc"].update(51)
+            monitor = types.SimpleNamespace(services=[vebus, battery])
+            control = autoshore.ControlLoop(config, monitor=monitor, gui=object())
+
+            self.assertEqual(control._read_soc(vebus), 51)
+            self.assertEqual(control._soc_source_name, "external com.victronenergy.battery.ttyS2")
+
+            battery.values["/Connected"].update(0)
+            self.assertEqual(control._read_soc(vebus), 62)
+            self.assertEqual(control._soc_source_name, "VE.Bus internal SoC")
+
+            control.apply_config(config, replace(config, use_external_battery_soc=False))
+            battery.values["/Connected"].update(1)
+            self.assertEqual(control._read_soc(vebus), 62)

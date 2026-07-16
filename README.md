@@ -21,12 +21,12 @@ Current version: `0.2.1`
 
 ## Compatibility and requirements
 
-AutoShore is designed for a Venus OS GX installation that exposes both of these D-Bus services:
+AutoShore requires a Venus OS GX installation that exposes the VE.Bus service below. With the default `Use_External_Battery_Soc: Auto`, it also uses a connected external battery service on `ttyS<n>` when available, then falls back to VE.Bus SoC.
 
-- `com.victronenergy.vebus`, with `/Mode` and `/Ac/State/AcIn1Available`
-- `com.victronenergy.battery`, with `/Soc`
+- `com.victronenergy.vebus`, with `/Mode`, `/Ac/State/AcIn1Available`, and `/Soc`
+- Optional external source: `com.victronenergy.battery.ttyS<n>`, with `/Soc`
 
-In practice, this means a GX device connected to a compatible VE.Bus Multi, Quattro, or inverter and to a battery monitor that publishes SoC. It can be used with standalone GX hardware, such as Venus GX, Cerbo GX, and Ekrano GX, as well as GX-equipped inverter/chargers, such as MultiPlus-II GX and EasySolar-II GX, when the required services are present. Victron documents GX support for compatible VE.Bus products and identifies the GX hardware used in the MultiPlus-II GX and EasySolar-II GX ranges in its [GX documentation](https://www.victronenergy.com/live/ccgx:root_access) and [Venus GX manual](https://www.victronenergy.com/upload/documents/Venus_GX/140558-CCGX__Venus_GX__Cerbo_GX__Cerbo-S_GX_Manual__non-CCGX_3_50_-pdf-en.pdf).
+In practice, this means a GX device connected to a compatible VE.Bus Multi, Quattro, or inverter that publishes usable SoC. An external shunt on `ttyS<n>` is optional and preferred by default when present. It can be used with standalone GX hardware, such as Venus GX, Cerbo GX, and Ekrano GX, as well as GX-equipped inverter/chargers, such as MultiPlus-II GX and EasySolar-II GX, when the required services are present. Victron documents GX support for compatible VE.Bus products and identifies the GX hardware used in the MultiPlus-II GX and EasySolar-II GX ranges in its [GX documentation](https://www.victronenergy.com/live/ccgx:root_access) and [Venus GX manual](https://www.victronenergy.com/upload/documents/Venus_GX/140558-CCGX__Venus_GX__Cerbo_GX__Cerbo-S_GX_Manual__non-CCGX_3_50_-pdf-en.pdf).
 
 Before installation, you need:
 
@@ -65,6 +65,7 @@ Edit [`config/autoshore.conf`](config/autoshore.conf) before the first installat
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `Global_Enable` | `True` | Starts AutoShore enabled. Use `True` or `False` (case-insensitive). |
+| `Use_External_Battery_Soc` | `Auto` | Use a valid connected `com.victronenergy.battery.ttyS<n>` SoC source when available, otherwise use VE.Bus `/Soc`. Set `False` to always use VE.Bus `/Soc`. |
 | `SoC_Percentage_Connect_Under` | `80` | Connect only below this SoC percentage. Values are clamped to 0 through 100. |
 | `SoC_Percentage_Disconnect_Over` | `90` | Disconnect at or above this SoC percentage. Values are clamped to 0 through 100. |
 | `Nord_Pool_Query_Time_UTC` | `1500` | UTC time for the daily next-day price query, in `HHMM` form. |
@@ -83,7 +84,7 @@ Missing, malformed, or unsupported configuration values prevent the daemon from 
 
 ### Changing an installed configuration
 
-The daemon reads its configuration at startup and does not reload it while running. To apply a change, update `/data/autoshore/autoshore.conf` on the GX device and restart the service, or run the installer again and choose to overwrite the existing configuration. During an upgrade, the installer asks whether to keep the existing configuration.
+The daemon validates its configuration at startup, then checks `/data/autoshore/autoshore.conf` for changes every two seconds. A valid manual edit takes effect without a restart. An invalid replacement is rejected with an error in the AutoShore log while the last valid configuration stays active. Changing the Nord Pool zone or currency starts fresh queries and uses a separate price-cache directory for that market. During an upgrade, the installer asks whether to keep the existing configuration.
 
 ## Installation
 

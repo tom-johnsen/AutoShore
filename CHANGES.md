@@ -1,0 +1,17 @@
+# Changelog
+
+## 0.2.1 - Initial git tracked version
+
+- Initial tracked version, no data to show.
+
+## 0.2.2 - Config hardening, External SoC detection
+
+- Added safe startup validation and live reload for `autoshore.conf`; invalid
+  replacements keep the last valid configuration active.
+- Separated Nord Pool price caches by zone and currency, and refreshes prices
+  when either market setting changes.
+- Added required `Use_External_Battery_Soc: Auto/False` configuration.
+  `Auto` prefers a valid connected `com.victronenergy.battery.ttyS<n>` source
+  and falls back to VE.Bus `/Soc` when the external source is unavailable.
+- Added configuration, cache, and SoC-source runtime tests that run without
+  GX D-Bus libraries.

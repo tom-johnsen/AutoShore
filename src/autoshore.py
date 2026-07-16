@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import sys
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -24,6 +25,7 @@ log = logging.getLogger("autoshore")
 BASE_DIR = Path(__file__).parent
 CONFIG_PATH = BASE_DIR / "autoshore.conf"
 DATA_DIR = BASE_DIR / "data"
+CONFIG_RELOAD_POLL_SECONDS = 2
 
 for version_path in (BASE_DIR / "VERSION", BASE_DIR.parent / "VERSION"):
     if version_path.is_file():
@@ -55,8 +57,8 @@ NORDPOOL_CURRENCIES = {"DKK", "EUR", "NOK", "PLN", "RON", "SEK"}
 
 class ConfigError(Exception):
     """Raised for a missing/malformed/out-of-choice-set config value.
-    Always fatal -- the daemon should refuse to start rather than run on
-    a config value it can't trust (e.g. a mistyped price zone)."""
+    Fatal at startup. During a live reload, the last valid configuration
+    stays active rather than applying an untrusted replacement."""
 
 
 def _clamp(value, lo, hi):
@@ -73,7 +75,24 @@ def _parse_bool(raw: str) -> bool:
 
 
 def _parse_percentage(raw: str) -> float:
-    return _clamp(float(raw), 0, 100)
+    return _clamp(_parse_float(raw, "a percentage"), 0, 100)
+
+
+def _parse_float(raw: str, description: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ConfigError(f"expected {description}, got {raw!r}") from None
+    if not math.isfinite(value):
+        raise ConfigError(f"expected a finite {description}, got {raw!r}")
+    return value
+
+
+def _parse_int(raw: str, description: str) -> int:
+    try:
+        return int(raw)
+    except ValueError:
+        raise ConfigError(f"expected {description}, got {raw!r}") from None
 
 
 def _parse_time_utc(raw: str) -> int:
@@ -105,14 +124,14 @@ def _parse_poll_interval(raw: str) -> int:
     try:
         amount = int(raw[:-1])
     except ValueError:
-        raise ConfigError(f"expected a duration like '30m' or '2h', got {raw!r}")
+        raise ConfigError(f"expected a duration like '30m' or '2h', got {raw!r}") from None
     if unit == "m":
         return _clamp(amount, 0, 60) * 60
     return _clamp(amount, 1, 10) * 3600
 
 
 def _parse_offset_seconds(raw: str) -> int:
-    return _clamp(int(raw), 0, 60)
+    return _clamp(_parse_int(raw, "an offset in seconds"), 0, 60)
 
 
 def _parse_choice(raw: str, choices: set, field: str) -> str:
@@ -126,12 +145,22 @@ def _parse_tz_override(raw: str) -> Optional[float]:
     value = raw.strip()
     if not value or value.lower() == "null":
         return None
-    return _clamp(float(value), -13, 12)
+    return _clamp(_parse_float(value, "a UTC offset in hours"), -13, 12)
 
 
-@dataclass
+def _parse_use_external_battery_soc(raw: str) -> bool:
+    value = raw.strip().lower()
+    if value == "auto":
+        return True
+    if value == "false":
+        return False
+    raise ConfigError(f"expected Auto/False, got {raw!r}")
+
+
+@dataclass(frozen=True)
 class Config:
     global_enable: bool
+    use_external_battery_soc: bool
     soc_connect_under: float
     soc_disconnect_over: float
     nordpool_query_time_utc: int  # minutes since midnight UTC
@@ -147,7 +176,12 @@ class Config:
     @classmethod
     def load(cls, path: Path) -> "Config":
         raw: dict[str, str] = {}
-        for lineno, line in enumerate(path.read_text().splitlines(), 1):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise ConfigError(f"{path}: unable to read configuration: {exc}") from None
+
+        for lineno, line in enumerate(text.splitlines(), 1):
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
@@ -164,25 +198,96 @@ class Config:
 
         return cls(
             global_enable=_parse_bool(get("Global_Enable")),
+            use_external_battery_soc=_parse_use_external_battery_soc(
+                get("Use_External_Battery_Soc")),
             soc_connect_under=_parse_percentage(get("SoC_Percentage_Connect_Under")),
             soc_disconnect_over=_parse_percentage(get("SoC_Percentage_Disconnect_Over")),
             nordpool_query_time_utc=_parse_time_utc(get("Nord_Pool_Query_Time_UTC")),
             nordpool_poll_interval_on_error=_parse_poll_interval(
                 get("Nord_Pool_Poll_Interval_On_Error")),
             nordpool_poll_tries_before_bail=_clamp(
-                int(get("Nord_Pool_Poll_Tries_Before_Bail")), 0, 50),
+                _parse_int(get("Nord_Pool_Poll_Tries_Before_Bail"), "a retry count"), 0, 50),
             nordpool_zone=_parse_choice(
                 get("Nord_Pool_Zone"), NORDPOOL_ZONES, "Nord_Pool_Zone"),
             nordpool_currency=_parse_choice(
                 get("Nord_Pool_Currency"), NORDPOOL_CURRENCIES, "Nord_Pool_Currency"),
             nordpool_price_threshold=_clamp(
-                float(get("Nord_Pool_Price_Threshold_Per_MWh")), 0, 9999),
+                _parse_float(
+                    get("Nord_Pool_Price_Threshold_Per_MWh"), "a price threshold"), 0, 9999),
             connect_before_offset=_parse_offset_seconds(
                 get("Nord_Pool_Connect_Before_Offset_Seconds")),
             disconnect_before_offset=_parse_offset_seconds(
                 get("Nord_Pool_Disconnect_Before_Offset_Seconds")),
             local_tz_override=_parse_tz_override(get("Local_Time_Zone_Offset_Override")),
         )
+
+
+ConfigSignature = tuple[int, int, int]
+
+
+def config_signature(path: Path) -> ConfigSignature:
+    try:
+        stat = path.stat()
+    except OSError as exc:
+        raise ConfigError(f"{path}: unable to inspect configuration: {exc}") from None
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+class ConfigManager:
+    """Keeps the last valid configuration active while watching its file.
+
+    A bad replacement after startup is rejected rather than taking the daemon
+    down. A bad initial configuration remains fatal and is handled by main().
+    """
+
+    def __init__(self, path: Path, config: Config):
+        self.path = path
+        self.config = config
+        self._signature = config_signature(path)
+        self._rejected_marker: Optional[object] = None
+
+    def reload_if_changed(self) -> Optional[tuple[Config, Config]]:
+        try:
+            signature = config_signature(self.path)
+        except ConfigError as exc:
+            marker = str(exc)
+            if marker != self._rejected_marker:
+                log.error("Configuration reload rejected: %s", exc)
+                self._rejected_marker = marker
+            return None
+
+        if signature == self._signature or signature == self._rejected_marker:
+            return None
+
+        try:
+            replacement = Config.load(self.path)
+        except ConfigError as exc:
+            log.error("Configuration reload rejected: %s", exc)
+            self._rejected_marker = signature
+            return None
+
+        previous = self.config
+        self.config = replacement
+        self._signature = signature
+        self._rejected_marker = None
+        log.info("Configuration reloaded from %s", self.path)
+        return previous, replacement
+
+    async def run(self, on_change) -> None:
+        while True:
+            await asyncio.sleep(CONFIG_RELOAD_POLL_SECONDS)
+            changed = self.reload_if_changed()
+            if changed is not None:
+                on_change(*changed)
+
+
+def load_initial_config(path: Path) -> ConfigManager:
+    """Loads the startup configuration or exits without a traceback."""
+    try:
+        return ConfigManager(path, Config.load(path))
+    except ConfigError as exc:
+        log.critical("AutoShore cannot start: %s", exc)
+        raise SystemExit(2) from None
 
 
 # --- Nord Pool price fetching -----------------------------------------------
@@ -225,19 +330,33 @@ class NordPoolClient:
         ]
 
 
-def price_cache_path(target_date: date) -> Path:
-    return DATA_DIR / f"{target_date:%Y-%m-%d}.json"
+def price_cache_path(target_date: date, config: Config) -> Path:
+    """Separates price data by the market settings that produced it.
+
+    Reusing an old date file after a zone or currency change would make the
+    control loop act on prices from the wrong market.
+    """
+    return (
+        DATA_DIR / f"{config.nordpool_zone}-{config.nordpool_currency}"
+        / f"{target_date:%Y-%m-%d}.json"
+    )
 
 
-def load_cached_prices(target_date: date) -> Optional[list[dict]]:
-    path = price_cache_path(target_date)
+def load_cached_prices(target_date: date, config: Config) -> Optional[list[dict]]:
+    path = price_cache_path(target_date, config)
     if not path.exists():
         return None
-    return json.loads(path.read_text())
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        log.warning("Ignoring unreadable price cache %s: %s", path, exc)
+        return None
 
 
-def save_prices(target_date: date, slots: list[dict]) -> None:
-    price_cache_path(target_date).write_text(json.dumps(slots, indent=2))
+def save_prices(target_date: date, slots: list[dict], config: Config) -> None:
+    path = price_cache_path(target_date, config)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(slots, indent=2), encoding="utf-8")
 
 
 def price_for(slots: list[dict], at: datetime) -> Optional[float]:
@@ -252,7 +371,7 @@ def price_for(slots: list[dict], at: datetime) -> Optional[float]:
     return None
 
 
-def merged_upcoming_slots() -> list[dict]:
+def merged_upcoming_slots(config: Config) -> list[dict]:
     """Today's + tomorrow's cached slots, deduplicated by start time and
     sorted chronologically. Nord Pool's day files overlap slightly (each
     starts the previous evening), hence the dedup by start timestamp."""
@@ -260,7 +379,7 @@ def merged_upcoming_slots() -> list[dict]:
     tomorrow = today + timedelta(days=1)
     merged: dict[str, dict] = {}
     for d in (today, tomorrow):
-        for slot in load_cached_prices(d) or []:
+        for slot in load_cached_prices(d, config) or []:
             merged[slot["start"]] = slot
     return sorted(merged.values(), key=lambda s: s["start"])
 
@@ -271,7 +390,7 @@ def upcoming_boundaries(config: Config) -> list[tuple[datetime, str]]:
     cheap/expensive verdict actually flips there). SOC isn't predictable
     ahead of time, so this is a price-only approximation of when a
     connect/disconnect might happen."""
-    slots = merged_upcoming_slots()
+    slots = merged_upcoming_slots(config)
     threshold = config.nordpool_price_threshold
 
     boundaries = []
@@ -315,7 +434,7 @@ def describe_next_change(config: Config) -> str:
 
     today = now.date()
     tomorrow = today + timedelta(days=1)
-    outlook_date = tomorrow if load_cached_prices(tomorrow) else today
+    outlook_date = tomorrow if load_cached_prices(tomorrow, config) else today
     return f"Next: no change during {outlook_date} scheduled"
 
 
@@ -325,6 +444,29 @@ class PriceScheduler:
     def __init__(self, config: Config, client: NordPoolClient):
         self.config = config
         self.client = client
+        self._wake = asyncio.Event()
+
+    def apply_config(self, previous: Config, replacement: Config) -> None:
+        """Applies a live configuration replacement and wakes the timer."""
+        market_changed = (
+            previous.nordpool_zone != replacement.nordpool_zone
+            or previous.nordpool_currency != replacement.nordpool_currency
+        )
+        self.config = replacement
+        if market_changed:
+            self.client = NordPoolClient(
+                replacement.nordpool_zone, replacement.nordpool_currency)
+            asyncio.create_task(self._refresh_market_prices())
+        self._wake.set()
+
+    async def _refresh_market_prices(self) -> None:
+        """Fetches prices for the new zone/currency cache namespace."""
+        today = datetime.now(timezone.utc).date()
+        log.info(
+            "Nord Pool market changed to %s/%s, fetching fresh prices",
+            self.config.nordpool_zone, self.config.nordpool_currency)
+        await self.fetch_with_retry(today)
+        await self.fetch_with_retry(today + timedelta(days=1))
 
     async def run(self) -> None:
         """Startup catch-up (today, if missing; tomorrow too if we've
@@ -333,14 +475,14 @@ class PriceScheduler:
         the daily fetch loop (tomorrow, at nordpool_query_time_utc, with
         retries)."""
         today = datetime.now(timezone.utc).date()
-        if load_cached_prices(today) is None:
+        if load_cached_prices(today, self.config) is None:
             log.info("No cached prices for today (%s), catching up", today)
             await self.fetch_with_retry(today)
 
         now = datetime.now(timezone.utc)
         past_query_time_today = (now.hour * 60 + now.minute) >= self.config.nordpool_query_time_utc
         tomorrow = today + timedelta(days=1)
-        if past_query_time_today and load_cached_prices(tomorrow) is None:
+        if past_query_time_today and load_cached_prices(tomorrow, self.config) is None:
             log.info(
                 "Past today's query time and no cached prices for tomorrow (%s), catching up",
                 tomorrow)
@@ -352,7 +494,13 @@ class PriceScheduler:
         log.info(describe_next_change(self.config))
 
         while True:
-            await asyncio.sleep(self._seconds_until_query_time())
+            try:
+                await asyncio.wait_for(
+                    self._wake.wait(), timeout=self._seconds_until_query_time())
+                self._wake.clear()
+                continue
+            except asyncio.TimeoutError:
+                pass
             tomorrow = datetime.now(timezone.utc).date() + timedelta(days=1)
             await self.fetch_with_retry(tomorrow)
 
@@ -365,34 +513,38 @@ class PriceScheduler:
         return (target - now).total_seconds()
 
     async def fetch_with_retry(self, target_date: date) -> None:
+        # Keep a coherent market client and cache namespace even if a config
+        # reload occurs while a request or its retry delay is in progress.
+        config = self.config
+        client = self.client
         tries = 0
         while True:
             try:
-                slots = await self.client.fetch(target_date)
+                slots = await client.fetch(target_date)
             except Exception:
                 log.exception("Nord Pool fetch failed for %s", target_date)
                 slots = None
 
             if slots is not None:
-                save_prices(target_date, slots)
+                save_prices(target_date, slots, config)
                 log.info("Saved %d Nord Pool price slots for %s", len(slots), target_date)
                 log.info(describe_next_change(self.config))
                 return
 
             tries += 1
             deadline_passed = datetime.now(timezone.utc).date() >= target_date
-            if tries >= self.config.nordpool_poll_tries_before_bail or deadline_passed:
+            if tries >= config.nordpool_poll_tries_before_bail or deadline_passed:
                 log.warning(
                     "Giving up on Nord Pool prices for %s after %d tries "
                     "(defaults to disconnected)", target_date, tries)
                 return
 
-            await asyncio.sleep(self.config.nordpool_poll_interval_on_error)
+            await asyncio.sleep(config.nordpool_poll_interval_on_error)
 
     async def force_fetch_next_day(self) -> None:
         """Triggered by the GUI /ForceFetchNextDay item."""
         tomorrow = datetime.now(timezone.utc).date() + timedelta(days=1)
-        if load_cached_prices(tomorrow) is not None:
+        if load_cached_prices(tomorrow, self.config) is not None:
             log.info("Nord Pool prices for %s already cached, nothing to do", tomorrow)
             return
         await self.fetch_with_retry(tomorrow)
@@ -402,12 +554,28 @@ class PriceScheduler:
 
 class VebusService(MonitorService, ServiceHandler):
     servicetype = "com.victronenergy.vebus"
-    paths = {"/Ac/State/AcIn1Available", "/Mode"}
+    paths = {"/Ac/State/AcIn1Available", "/Mode", "/Soc"}
 
 
 class BatteryService(MonitorService, ServiceHandler):
     servicetype = "com.victronenergy.battery"
-    paths = {"/Soc"}
+    paths = {"/Connected", "/Soc"}
+
+
+class AutoShoreMonitor(Monitor):
+    """Wakes the control loop when a monitored service appears or vanishes."""
+
+    def __init__(self, bus, itemsChanged=None, servicesChanged=None):
+        super().__init__(bus, itemsChanged=itemsChanged)
+        self._services_changed = servicesChanged
+
+    async def serviceAdded(self, service) -> None:
+        if self._services_changed is not None:
+            self._services_changed(service)
+
+    async def serviceRemoved(self, service) -> None:
+        if self._services_changed is not None:
+            self._services_changed(service)
 
 
 # --- AutoShore's own dbus service (GUI-visible switch) ----------------------
@@ -527,6 +695,7 @@ class ControlLoop:
         # The Mode value we expect while AutoShore is enabled.  It is seeded
         # from the device on activation, then updated whenever we write Mode.
         self._expected_mode: Optional[int] = None
+        self._soc_source_name: Optional[str] = None
         self._wake = asyncio.Event()
 
     def on_dbus_change(self, service, values) -> None:
@@ -543,11 +712,67 @@ class ControlLoop:
             self._expected_mode = None
         self._wake.set()
 
+    def apply_config(self, previous: Config, replacement: Config) -> None:
+        """Applies a validated configuration file replacement immediately."""
+        self.config = replacement
+        # The GUI toggle is a temporary runtime override until GUI edits are
+        # written to disk. Do not discard it for an unrelated file edit.
+        if previous.global_enable != replacement.global_enable:
+            self.set_enabled(replacement.global_enable)
+        else:
+            self._wake.set()
+
     def _find_service(self, cls):
         for service in self.monitor.services:
             if isinstance(service, cls):
                 return service
         return None
+
+    @staticmethod
+    def _valid_soc(value) -> bool:
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            and 0 <= value <= 100
+        )
+
+    def _external_battery_services(self) -> list[BatteryService]:
+        """Available external shunts, ordered by their dynamic ttyS name."""
+        services = []
+        for service in self.monitor.services:
+            if not isinstance(service, BatteryService):
+                continue
+            device = service.name.rsplit(".", 1)[-1]
+            if device.startswith("ttyS") and service.get_value("/Connected") != 0:
+                services.append(service)
+        return sorted(services, key=lambda service: service.name)
+
+    def _read_soc(self, vebus: VebusService) -> Optional[float]:
+        source_name: Optional[str] = None
+        soc: Optional[float] = None
+
+        if self.config.use_external_battery_soc:
+            for battery in self._external_battery_services():
+                candidate = battery.get_value("/Soc")
+                if self._valid_soc(candidate):
+                    soc = candidate
+                    source_name = f"external {battery.name}"
+                    break
+
+        if soc is None:
+            candidate = vebus.get_value("/Soc")
+            if self._valid_soc(candidate):
+                soc = candidate
+                source_name = "VE.Bus internal SoC"
+
+        if source_name != self._soc_source_name:
+            if source_name is None:
+                log.warning("No usable battery SoC source")
+            else:
+                log.info("SoC source changed: %s", source_name)
+            self._soc_source_name = source_name
+        return soc
 
     @staticmethod
     def _shore_in_use(mode: Optional[int]) -> bool:
@@ -588,9 +813,8 @@ class ControlLoop:
 
     async def _evaluate_and_act(self) -> None:
         vebus = self._find_service(VebusService)
-        battery = self._find_service(BatteryService)
-        if vebus is None or battery is None:
-            self.gui.publish_status(connected=False, reason="waiting for devices")
+        if vebus is None:
+            self.gui.publish_status(connected=False, reason="waiting for VE.Bus device")
             return
 
         if not self.enabled:
@@ -631,7 +855,7 @@ class ControlLoop:
             self.gui.publish_status(connected=False, reason="no price data")
 
         now = datetime.now(timezone.utc)
-        slots = load_cached_prices(now.date())
+        slots = load_cached_prices(now.date(), self.config)
         if not slots:
             await default_disconnect()
             return
@@ -641,7 +865,10 @@ class ControlLoop:
             await default_disconnect()
             return
 
-        soc = battery.get_value("/Soc")
+        soc = self._read_soc(vebus)
+        if soc is None:
+            self.gui.publish_status(connected=False, reason="waiting for battery SOC")
+            return
         connect_price = price_for(slots, now + timedelta(seconds=self.config.connect_before_offset))
         disconnect_price = price_for(slots, now + timedelta(seconds=self.config.disconnect_before_offset))
 
@@ -690,7 +917,8 @@ class ControlLoop:
 async def main() -> None:
     logging.basicConfig(level=logging.INFO)
 
-    config = Config.load(CONFIG_PATH)
+    config_manager = load_initial_config(CONFIG_PATH)
+    config = config_manager.config
     DATA_DIR.mkdir(exist_ok=True)
 
     bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
@@ -715,10 +943,24 @@ async def main() -> None:
         if control_loop is not None:
             control_loop.on_dbus_change(service, values)
 
+    def on_monitor_service_changed(service):
+        if control_loop is not None:
+            control_loop.on_dbus_change(service, {})
+
+    def on_config_changed(previous: Config, replacement: Config):
+        assert control_loop is not None
+        assert scheduler is not None
+        control_loop.apply_config(previous, replacement)
+        scheduler.apply_config(previous, replacement)
+
     gui = AutoShoreGuiService(bus, on_enabled=on_enabled, on_force_fetch=on_force_fetch)
     await gui.register()
 
-    monitor = await Monitor.create(bus, itemsChanged=on_dbus_change)
+    monitor = await AutoShoreMonitor.create(
+        bus,
+        itemsChanged=on_dbus_change,
+        servicesChanged=on_monitor_service_changed,
+    )
 
     client = NordPoolClient(config.nordpool_zone, config.nordpool_currency)
     scheduler = PriceScheduler(config, client)
@@ -732,6 +974,7 @@ async def main() -> None:
     await asyncio.gather(
         scheduler.run(),
         control_loop.run(),
+        config_manager.run(on_config_changed),
         bus.wait_for_disconnect(),
     )
 
