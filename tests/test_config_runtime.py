@@ -223,3 +223,37 @@ class ConfigRuntimeTest(unittest.TestCase):
             control.apply_config(config, replace(config, use_external_battery_soc=False))
             battery.values["/Connected"].update(1)
             self.assertEqual(control._read_soc(vebus), 62)
+
+    def test_gx_timezone_formats_labels_without_changing_utc_schedule(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = autoshore.Config.load(self.write_config(Path(temp_dir)))
+            settings = autoshore.SettingsService(
+                None, "com.victronenergy.settings", "settings")
+            settings.values["/Settings/System/TimeZone"].update("Europe/Oslo")
+            resolver = autoshore.DeviceTimezoneResolver(
+                types.SimpleNamespace(services=[settings]))
+            display_tz = resolver.resolve(config)
+
+            summer_utc = autoshore.datetime(2026, 7, 17, 21, 30, tzinfo=autoshore.timezone.utc)
+            winter_utc = autoshore.datetime(2026, 1, 17, 21, 30, tzinfo=autoshore.timezone.utc)
+            self.assertEqual(summer_utc.astimezone(display_tz).strftime("%H:%M"), "23:30")
+            self.assertEqual(winter_utc.astimezone(display_tz).strftime("%H:%M"), "22:30")
+
+            next_slot = autoshore.datetime.now(autoshore.timezone.utc).replace(
+                second=0, microsecond=0) + autoshore.timedelta(hours=1)
+            slots = [
+                {"start": (next_slot - autoshore.timedelta(minutes=15)).isoformat(), "price": 600},
+                {"start": next_slot.isoformat(), "price": 100},
+            ]
+            with patch.object(autoshore, "merged_upcoming_slots", return_value=slots):
+                label = autoshore.describe_next_change(config, display_tz)
+            self.assertEqual(label, f"Next: connect at {next_slot.astimezone(display_tz):%H:%M}")
+
+            override = replace(config, local_tz_override=0)
+            self.assertEqual(
+                resolver.resolve(override).utcoffset(summer_utc), autoshore.timedelta(0))
+
+            settings.values["/Settings/System/TimeZone"].update("Not/A_Real_Timezone")
+            with self.assertLogs("autoshore", level="WARNING") as logs:
+                self.assertIsNotNone(resolver.resolve(config))
+            self.assertIn("GX timezone 'Not/A_Real_Timezone' is invalid", logs.output[0])

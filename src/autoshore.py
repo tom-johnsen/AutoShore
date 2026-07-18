@@ -1,5 +1,25 @@
-"""AutoShore control daemon. See docs/workflow.md for the decision logic
-this implements."""
+"""Control shore power on a Victron GX device from Nord Pool prices.
+
+AutoShore is a long-running Venus OS daemon.  It reads a required text
+configuration file, retrieves day-ahead prices from Nord Pool, observes VE.Bus
+and battery state through the GX system D-Bus, and writes VE.Bus ``/Mode`` when
+its price and state-of-charge rules call for a change.
+
+The module has three cooperating asynchronous loops:
+
+* :class:`PriceScheduler` maintains the price cache.  Its query clock is UTC
+  because ``Nord_Pool_Query_Time_UTC`` is explicitly a UTC configuration value.
+* :class:`ControlLoop` reacts to D-Bus changes and price boundaries, applying
+  the decision tree described in ``docs/workflow.md``.
+* :class:`ConfigManager` polls for replacement configuration files and applies
+  only fully valid replacements, preserving the last known-good configuration
+  after a live edit error.
+
+``AutoShoreGuiService`` publishes the enabled toggle and status in the GX GUI.
+The GUI schedule label uses the GX timezone setting, including daylight saving
+time, but that presentation conversion never changes scheduling or price-cache
+timestamps.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -11,6 +31,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 sys.path.insert(0, "/opt/victronenergy/dbus-mqtt-integrations")
 
@@ -22,11 +43,16 @@ from dbus_fast.constants import BusType
 
 log = logging.getLogger("autoshore")
 
+# Files are installed beside this module on the GX device.  Keeping paths
+# relative to the module avoids depending on the daemon's working directory.
 BASE_DIR = Path(__file__).parent
 CONFIG_PATH = BASE_DIR / "autoshore.conf"
 DATA_DIR = BASE_DIR / "data"
+# Interval used to detect an operator replacing the text configuration file.
 CONFIG_RELOAD_POLL_SECONDS = 2
 
+# Development runs may keep VERSION in the repository root, while installed
+# GX deployments place it beside the daemon.  Accept either location.
 for version_path in (BASE_DIR / "VERSION", BASE_DIR.parent / "VERSION"):
     if version_path.is_file():
         VERSION = version_path.read_text(encoding="utf-8").strip()
@@ -36,17 +62,22 @@ else:
 
 AUTOSHORE_SERVICE_NAME = "com.victronenergy.switch.autoshore"
 
+# Values of com.victronenergy.vebus /Mode.  AutoShore only writes ON and
+# INVERTER_ONLY; the other values indicate a native user-selected mode that it
+# must leave alone.
 VEBUS_MODE_CHARGER_ONLY = 1
 VEBUS_MODE_INVERTER_ONLY = 2
 VEBUS_MODE_ON = 3
 VEBUS_MODE_OFF = 4
 
-# Per vendor/dbus-switch/dbus-switch.py -- this firmware's switch pane only
-# renders these three; no dropdown/three-state widget is available.
+# Values expected by the Venus OS dbus-switch GUI schema.  This firmware's
+# switch pane has momentary and toggle rows, but no three-state selector.
 SWITCH_TYPE_MOMENTARY = 0
 SWITCH_TYPE_TOGGLE = 1
 OUTPUT_FUNCTION_MANUAL = 2
 
+# Nord Pool Day Ahead delivery areas and currencies accepted by the upstream
+# API.  Validation is strict so a typo cannot silently fetch another market.
 NORDPOOL_ZONES = {
     "EE", "LT", "LV", "AR", "BE", "FR", "GER", "NL", "PL",
     "DK1", "DK2", "FI", "NO1", "NO2", "NO3", "NO4", "NO5",
@@ -56,16 +87,21 @@ NORDPOOL_CURRENCIES = {"DKK", "EUR", "NOK", "PLN", "RON", "SEK"}
 
 
 class ConfigError(Exception):
-    """Raised for a missing/malformed/out-of-choice-set config value.
-    Fatal at startup. During a live reload, the last valid configuration
-    stays active rather than applying an untrusted replacement."""
+    """Report a configuration file that cannot safely drive AutoShore.
+
+    Missing keys, malformed values, and values outside a supported choice set
+    all use this exception.  Startup treats it as fatal.  A later live reload
+    logs it and retains the active configuration instead.
+    """
 
 
 def _clamp(value, lo, hi):
+    """Return ``value`` restricted to the inclusive ``lo`` to ``hi`` range."""
     return max(lo, min(hi, value))
 
 
 def _parse_bool(raw: str) -> bool:
+    """Parse the only accepted boolean spellings: ``True`` and ``False``."""
     v = raw.strip().lower()
     if v == "true":
         return True
@@ -75,10 +111,12 @@ def _parse_bool(raw: str) -> bool:
 
 
 def _parse_percentage(raw: str) -> float:
+    """Parse a finite percentage and clamp it to the safe 0 through 100 range."""
     return _clamp(_parse_float(raw, "a percentage"), 0, 100)
 
 
 def _parse_float(raw: str, description: str) -> float:
+    """Parse a finite decimal, raising :class:`ConfigError` with field context."""
     try:
         value = float(raw)
     except ValueError:
@@ -89,6 +127,7 @@ def _parse_float(raw: str, description: str) -> float:
 
 
 def _parse_int(raw: str, description: str) -> int:
+    """Parse a base-10 integer, preserving a useful configuration error message."""
     try:
         return int(raw)
     except ValueError:
@@ -96,9 +135,12 @@ def _parse_int(raw: str, description: str) -> int:
 
 
 def _parse_time_utc(raw: str) -> int:
-    """Parse a WXYZ 24h time (e.g. '1500') into minutes since midnight.
-    Rejects anything that isn't a valid 24h time rather than clamping it
-    into one."""
+    """Parse a UTC ``HHMM`` value into minutes after midnight.
+
+    The value drives the daily Nord Pool fetch timer.  Invalid hours or
+    minutes are rejected instead of clamped, because a mistyped fetch time
+    must not create an unexpected daily schedule.
+    """
     digits = raw.strip()
     if not digits.isdigit() or len(digits) > 4:
         raise ConfigError(f"expected a 4-digit UTC time (e.g. 1500), got {raw!r}")
@@ -116,7 +158,11 @@ def _parse_time_utc(raw: str) -> int:
 
 
 def _parse_poll_interval(raw: str) -> int:
-    """Parse '0-60m' or '1-10h' into seconds."""
+    """Parse a retry interval such as ``30m`` or ``2h`` into seconds.
+
+    Minute values are limited to 0 through 60 and hour values to 1 through 10.
+    Clamping keeps a valid unit from creating an unbounded retry delay.
+    """
     raw = raw.strip()
     if len(raw) < 2 or raw[-1].lower() not in "mh":
         raise ConfigError(f"expected a duration like '30m' or '2h', got {raw!r}")
@@ -131,10 +177,12 @@ def _parse_poll_interval(raw: str) -> int:
 
 
 def _parse_offset_seconds(raw: str) -> int:
+    """Parse and clamp a before-boundary control offset to 0 through 60 seconds."""
     return _clamp(_parse_int(raw, "an offset in seconds"), 0, 60)
 
 
 def _parse_choice(raw: str, choices: set, field: str) -> str:
+    """Validate a trimmed setting against its explicit supported choices."""
     value = raw.strip()
     if value not in choices:
         raise ConfigError(f"{field} must be one of {sorted(choices)}, got {raw!r}")
@@ -142,6 +190,11 @@ def _parse_choice(raw: str, choices: set, field: str) -> str:
 
 
 def _parse_tz_override(raw: str) -> Optional[float]:
+    """Parse an optional fixed UTC offset in hours for GUI-label display.
+
+    An empty value or ``null`` selects automatic GX timezone resolution.  A
+    numeric value may be fractional, allowing offsets such as UTC+05:30.
+    """
     value = raw.strip()
     if not value or value.lower() == "null":
         return None
@@ -149,6 +202,12 @@ def _parse_tz_override(raw: str) -> Optional[float]:
 
 
 def _parse_use_external_battery_soc(raw: str) -> bool:
+    """Map required ``Auto`` or ``False`` source selection to a boolean.
+
+    ``Auto`` enables a search for a usable external ttyS battery service and
+    falls back to VE.Bus SoC.  ``False`` always uses VE.Bus SoC.  No implicit
+    default is accepted because a missing setting is a configuration error.
+    """
     value = raw.strip().lower()
     if value == "auto":
         return True
@@ -159,6 +218,16 @@ def _parse_use_external_battery_soc(raw: str) -> bool:
 
 @dataclass(frozen=True)
 class Config:
+    """Validated immutable snapshot of ``autoshore.conf``.
+
+    The snapshot is shared by the scheduler and control loop.  Replacing it as
+    a whole object on a successful reload prevents either loop from seeing a
+    partially parsed configuration.
+
+    ``nordpool_query_time_utc`` is minutes after UTC midnight.  The two price
+    offsets are seconds before a future slot boundary.  ``local_tz_override``
+    is only a display override and never affects UTC fetch scheduling.
+    """
     global_enable: bool
     use_external_battery_soc: bool
     soc_connect_under: float
@@ -175,6 +244,12 @@ class Config:
 
     @classmethod
     def load(cls, path: Path) -> "Config":
+        """Read, validate, and return a complete configuration snapshot.
+
+        The simple ``Key: Value`` format supports blank lines and comments.
+        Every supported key is required.  Duplicate keys use the last value,
+        matching common line-oriented configuration-file behavior.
+        """
         raw: dict[str, str] = {}
         try:
             text = path.read_text(encoding="utf-8")
@@ -191,6 +266,7 @@ class Config:
             raw[key.strip()] = value.strip()
 
         def get(key: str) -> str:
+            """Return a required raw setting or identify the missing key."""
             try:
                 return raw[key]
             except KeyError:
@@ -222,10 +298,13 @@ class Config:
         )
 
 
+# ``inode, size, mtime_ns`` distinguishes normal file replacement and in-place
+# editing while avoiding repeated parsing of an unchanged configuration.
 ConfigSignature = tuple[int, int, int]
 
 
 def config_signature(path: Path) -> ConfigSignature:
+    """Return the file identity used by :class:`ConfigManager` change detection."""
     try:
         stat = path.stat()
     except OSError as exc:
@@ -241,12 +320,19 @@ class ConfigManager:
     """
 
     def __init__(self, path: Path, config: Config):
+        """Start watching ``path`` with ``config`` as the known-good baseline."""
         self.path = path
         self.config = config
         self._signature = config_signature(path)
         self._rejected_marker: Optional[object] = None
 
     def reload_if_changed(self) -> Optional[tuple[Config, Config]]:
+        """Apply one changed, valid file and return ``(previous, replacement)``.
+
+        Returns ``None`` for an unchanged file, an unreadable file, or an
+        invalid replacement.  A rejected signature is remembered so the same
+        bad file is logged once instead of every polling interval.
+        """
         try:
             signature = config_signature(self.path)
         except ConfigError as exc:
@@ -274,6 +360,7 @@ class ConfigManager:
         return previous, replacement
 
     async def run(self, on_change) -> None:
+        """Poll forever and synchronously notify ``on_change`` after each reload."""
         while True:
             await asyncio.sleep(CONFIG_RELOAD_POLL_SECONDS)
             changed = self.reload_if_changed()
@@ -282,7 +369,11 @@ class ConfigManager:
 
 
 def load_initial_config(path: Path) -> ConfigManager:
-    """Loads the startup configuration or exits without a traceback."""
+    """Load startup configuration or exit cleanly without a Python traceback.
+
+    Startup has no safe last-known-good configuration, so unlike a live reload
+    a bad file prevents the daemon from starting and exits with status 2.
+    """
     try:
         return ConfigManager(path, Config.load(path))
     except ConfigError as exc:
@@ -293,16 +384,28 @@ def load_initial_config(path: Path) -> ConfigManager:
 # --- Nord Pool price fetching -----------------------------------------------
 
 class NordPoolClient:
+    """Minimal Nord Pool Day Ahead API client for one delivery area and currency.
+
+    This class performs one HTTP request at a time and deliberately has no
+    retry policy.  :class:`PriceScheduler` owns retries so it can apply the
+    configured delay, retry limit, cache, and cancellation behavior.
+    """
+
     BASE_URL = "https://dataportal-api.nordpoolgroup.com/api/DayAheadPrices"
 
     def __init__(self, zone: str, currency: str):
+        """Bind requests to a validated Nord Pool ``zone`` and ``currency``."""
         self.zone = zone
         self.currency = currency
 
     async def fetch(self, target_date: date) -> Optional[list[dict]]:
-        """Single-shot fetch. None on failure or HTTP 204 (not published yet).
-        Raises on any other HTTP error -- retrying is the caller's job
-        (PriceScheduler), not this client's."""
+        """Fetch one delivery day and normalize it to AutoShore price slots.
+
+        Returns ``None`` for HTTP 204, which Nord Pool uses before data is
+        published.  Other HTTP and transport errors propagate to the caller,
+        which is responsible for retrying.  Each returned slot has ISO 8601
+        ``start`` and ``end`` timestamps plus the selected area's ``price``.
+        """
         params = {
             "date": target_date.isoformat(),
             "market": "DayAhead",
@@ -343,6 +446,12 @@ def price_cache_path(target_date: date, config: Config) -> Path:
 
 
 def load_cached_prices(target_date: date, config: Config) -> Optional[list[dict]]:
+    """Load one market-specific cached day, or return ``None`` when unavailable.
+
+    Cache corruption and read errors are non-fatal.  The scheduler can fetch a
+    replacement, while the control loop takes its documented safe no-price
+    path until usable data exists.
+    """
     path = price_cache_path(target_date, config)
     if not path.exists():
         return None
@@ -354,15 +463,19 @@ def load_cached_prices(target_date: date, config: Config) -> Optional[list[dict]
 
 
 def save_prices(target_date: date, slots: list[dict], config: Config) -> None:
+    """Persist normalized price slots under their zone and currency namespace."""
     path = price_cache_path(target_date, config)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(slots, indent=2), encoding="utf-8")
 
 
 def price_for(slots: list[dict], at: datetime) -> Optional[float]:
-    """Price of the 15-minute slot covering `at`. `at` must be timezone-aware
-    (e.g. datetime.now(timezone.utc)) since slot boundaries carry a UTC
-    offset."""
+    """Return the price slot covering timezone-aware ``at``, if any.
+
+    Nord Pool timestamps include their UTC offsets.  Callers must therefore
+    pass a timezone-aware instant, normally ``datetime.now(timezone.utc)``, so
+    Python compares absolute times rather than ambiguous local clock values.
+    """
     for slot in slots:
         start = datetime.fromisoformat(slot["start"])
         end = datetime.fromisoformat(slot["end"])
@@ -372,9 +485,12 @@ def price_for(slots: list[dict], at: datetime) -> Optional[float]:
 
 
 def merged_upcoming_slots(config: Config) -> list[dict]:
-    """Today's + tomorrow's cached slots, deduplicated by start time and
-    sorted chronologically. Nord Pool's day files overlap slightly (each
-    starts the previous evening), hence the dedup by start timestamp."""
+    """Return a chronological, de-duplicated horizon of today and tomorrow.
+
+    Nord Pool day responses overlap near their delivery-day edges.  The slot
+    start timestamp is therefore used as the identity key before sorting.
+    This shared horizon feeds both control wake times and GUI predictions.
+    """
     today = datetime.now(timezone.utc).date()
     tomorrow = today + timedelta(days=1)
     merged: dict[str, dict] = {}
@@ -385,11 +501,14 @@ def merged_upcoming_slots(config: Config) -> list[dict]:
 
 
 def upcoming_boundaries(config: Config) -> list[tuple[datetime, str]]:
-    """Points where the price actually crosses config's threshold (not
-    every 15-minute slot edge -- a boundary only matters if the
-    cheap/expensive verdict actually flips there). SOC isn't predictable
-    ahead of time, so this is a price-only approximation of when a
-    connect/disconnect might happen."""
+    """Return upcoming price-threshold transitions and their action names.
+
+    A boundary exists only when adjacent slots change from cheap to expensive
+    or the reverse.  The returned timestamp incorporates the relevant
+    before-boundary offset, letting the control loop wake early.  State of
+    charge is not predictable, so these are price-only possible actions, not
+    guarantees that the final SoC rule will switch VE.Bus mode.
+    """
     slots = merged_upcoming_slots(config)
     threshold = config.nordpool_price_threshold
 
@@ -408,17 +527,24 @@ def upcoming_boundaries(config: Config) -> list[tuple[datetime, str]]:
 
 
 def local_tzinfo(config: Config):
-    """config.local_tz_override wins if set (fractional hours, e.g. 5.5
-    for UTC+5:30); otherwise queries the device's own configured local
-    timezone."""
+    """Return the fixed display override or the daemon-local fallback timezone.
+
+    ``DeviceTimezoneResolver`` normally supplies the GX IANA timezone.  This
+    helper handles an explicit override and the final fallback only, and never
+    participates in UTC scheduler calculations.
+    """
     if config.local_tz_override is not None:
         return timezone(timedelta(hours=config.local_tz_override))
     return datetime.now().astimezone().tzinfo
 
 
-def describe_next_change(config: Config) -> str:
-    """Human-readable "next scheduled change" line, used both for the
-    GUI toggle's Name and for startup/fetch logging."""
+def describe_next_change(config: Config, display_tz=None) -> str:
+    """Build the GUI and log label for the next price-driven transition.
+
+    ``display_tz`` changes only the human-readable clock value.  Boundary
+    discovery, offsets, and future filtering remain UTC.  When no transition
+    is in the cached horizon, name the day for which data was considered.
+    """
     now = datetime.now(timezone.utc)
     future = sorted(b for b in upcoming_boundaries(config) if b[0] > now)
     if future:
@@ -429,7 +555,7 @@ def describe_next_change(config: Config) -> str:
             else config.disconnect_before_offset
         )
         display_when = when + timedelta(seconds=offset)
-        local = display_when.astimezone(local_tzinfo(config))
+        local = display_when.astimezone(display_tz or local_tzinfo(config))
         return f"Next: {kind} at {local:%H:%M}"
 
     today = now.date()
@@ -441,13 +567,38 @@ def describe_next_change(config: Config) -> str:
 # --- Price fetch scheduler (SG1 in docs/workflow.md) ------------------------
 
 class PriceScheduler:
-    def __init__(self, config: Config, client: NordPoolClient):
+    """Maintain current and next-day Nord Pool caches on a UTC daily clock.
+
+    The scheduler catches up after a restart, waits until the configured UTC
+    query time for each next-day fetch, and retries temporary failures.  A
+    configuration market change creates a new client and immediately fetches
+    its separate cache namespace.  GUI timezone resolution is used only when
+    logging the next predicted control action.
+    """
+
+    def __init__(self, config: Config, client: NordPoolClient, timezone_resolver=None):
+        """Create a scheduler for the active config, API client, and label timezone."""
         self.config = config
         self.client = client
+        self.timezone_resolver = timezone_resolver
         self._wake = asyncio.Event()
 
+    def _describe_next_change(self) -> str:
+        """Format the schedule label using GX display time when available."""
+        display_tz = (
+            self.timezone_resolver.resolve(self.config)
+            if self.timezone_resolver is not None
+            else None
+        )
+        return describe_next_change(self.config, display_tz)
+
     def apply_config(self, previous: Config, replacement: Config) -> None:
-        """Applies a live configuration replacement and wakes the timer."""
+        """Apply a valid live replacement and wake the daily wait immediately.
+
+        Zone or currency changes also replace the bound API client and launch
+        a fetch for both required dates in the new cache namespace.  Other
+        changes only alter future timing or retry behavior.
+        """
         market_changed = (
             previous.nordpool_zone != replacement.nordpool_zone
             or previous.nordpool_currency != replacement.nordpool_currency
@@ -460,7 +611,7 @@ class PriceScheduler:
         self._wake.set()
 
     async def _refresh_market_prices(self) -> None:
-        """Fetches prices for the new zone/currency cache namespace."""
+        """Populate today and tomorrow for a newly selected market namespace."""
         today = datetime.now(timezone.utc).date()
         log.info(
             "Nord Pool market changed to %s/%s, fetching fresh prices",
@@ -469,11 +620,13 @@ class PriceScheduler:
         await self.fetch_with_retry(today + timedelta(days=1))
 
     async def run(self) -> None:
-        """Startup catch-up (today, if missing; tomorrow too if we've
-        already passed today's query time -- e.g. the daemon was
-        restarted late in the day and missed the scheduled fetch) then
-        the daily fetch loop (tomorrow, at nordpool_query_time_utc, with
-        retries)."""
+        """Catch up missing data, then fetch tomorrow once per configured UTC day.
+
+        A late daemon start may have missed today's scheduled query, so it
+        also obtains tomorrow if required.  An event from live configuration
+        wakes the wait and recalculates its UTC deadline without altering the
+        current request already in flight.
+        """
         today = datetime.now(timezone.utc).date()
         if load_cached_prices(today, self.config) is None:
             log.info("No cached prices for today (%s), catching up", today)
@@ -491,7 +644,7 @@ class PriceScheduler:
         # fetch_with_retry() already logs this when it actually fetches;
         # log it here too so startup always reports the outlook even when
         # everything was already cached and no fetch happened.
-        log.info(describe_next_change(self.config))
+        log.info(self._describe_next_change())
 
         while True:
             try:
@@ -505,6 +658,11 @@ class PriceScheduler:
             await self.fetch_with_retry(tomorrow)
 
     def _seconds_until_query_time(self) -> float:
+        """Return seconds to the next ``nordpool_query_time_utc`` instant.
+
+        This is intentionally UTC-only.  GX timezone and daylight-saving
+        conversions are presentation concerns and must not move the API fetch.
+        """
         now = datetime.now(timezone.utc)
         target = now.replace(hour=0, minute=0, second=0, microsecond=0) \
             + timedelta(minutes=self.config.nordpool_query_time_utc)
@@ -513,6 +671,15 @@ class PriceScheduler:
         return (target - now).total_seconds()
 
     async def fetch_with_retry(self, target_date: date) -> None:
+        """Fetch and cache a day, retrying with the snapshot active at entry.
+
+        The client and config are captured before the first request.  A live
+        reload during a request or delay cannot make an old response land in a
+        new market namespace.  Repeated failure, a retry limit, or the target
+        date arriving ends the attempt and leaves the control loop to use its
+        safe no-price behavior.
+        """
+
         # Keep a coherent market client and cache namespace even if a config
         # reload occurs while a request or its retry delay is in progress.
         config = self.config
@@ -528,7 +695,7 @@ class PriceScheduler:
             if slots is not None:
                 save_prices(target_date, slots, config)
                 log.info("Saved %d Nord Pool price slots for %s", len(slots), target_date)
-                log.info(describe_next_change(self.config))
+                log.info(self._describe_next_change())
                 return
 
             tries += 1
@@ -542,7 +709,7 @@ class PriceScheduler:
             await asyncio.sleep(config.nordpool_poll_interval_on_error)
 
     async def force_fetch_next_day(self) -> None:
-        """Triggered by the GUI /ForceFetchNextDay item."""
+        """Fetch tomorrow on GUI request unless its active-market cache exists."""
         tomorrow = datetime.now(timezone.utc).date() + timedelta(days=1)
         if load_cached_prices(tomorrow, self.config) is not None:
             log.info("Nord Pool prices for %s already cached, nothing to do", tomorrow)
@@ -553,42 +720,125 @@ class PriceScheduler:
 # --- dbus readers: vebus + battery, event-driven via aiovelib.client.Monitor -
 
 class VebusService(MonitorService, ServiceHandler):
+    """Monitor the VE.Bus device paths used for shore state, mode, and SoC.
+
+    ``/Ac/State/AcIn1Available`` reports shore presence.  ``/Mode`` is both
+    observed for manual changes and written by the control loop.  ``/Soc`` is
+    the fallback battery source when an external shunt is unavailable.
+    """
+
     servicetype = "com.victronenergy.vebus"
     paths = {"/Ac/State/AcIn1Available", "/Mode", "/Soc"}
 
 
 class BatteryService(MonitorService, ServiceHandler):
+    """Monitor an external battery service for connection state and SoC.
+
+    The control loop considers only connected services with a dynamic ``ttyS``
+    suffix, which identifies the external serial battery/shunt sources chosen
+    by AutoShore's ``Use_External_Battery_Soc: Auto`` policy.
+    """
+
     servicetype = "com.victronenergy.battery"
     paths = {"/Connected", "/Soc"}
 
 
+class SettingsService(MonitorService, ServiceHandler):
+    """Monitor the GX IANA timezone used to render human-facing schedule time."""
+
+    servicetype = "com.victronenergy.settings"
+    paths = {"/Settings/System/TimeZone"}
+
+
 class AutoShoreMonitor(Monitor):
-    """Wakes the control loop when a monitored service appears or vanishes."""
+    """Extend aiovelib's monitor with service lifecycle wake notifications.
+
+    Item changes arrive through aiovelib's ``itemsChanged`` callback.  This
+    subclass also reports a service appearing or disappearing, which matters
+    when VE.Bus, a battery source, or the GX settings service becomes usable.
+    """
 
     def __init__(self, bus, itemsChanged=None, servicesChanged=None):
+        """Build a monitor and retain the optional service lifecycle callback."""
         super().__init__(bus, itemsChanged=itemsChanged)
         self._services_changed = servicesChanged
 
     async def serviceAdded(self, service) -> None:
+        """Forward an added monitored service so control state is re-evaluated."""
         if self._services_changed is not None:
             self._services_changed(service)
 
     async def serviceRemoved(self, service) -> None:
+        """Forward a removed monitored service so stale state is not assumed."""
         if self._services_changed is not None:
             self._services_changed(service)
+
+
+class DeviceTimezoneResolver:
+    """Resolve the GX IANA timezone for presentation, never for scheduling.
+
+    The settings service stores names such as ``Europe/Oslo``.  ``ZoneInfo``
+    supplies the correct daylight-saving rule for labels.  An explicit config
+    UTC-offset override wins, while a missing or invalid GX setting falls back
+    to the daemon-local timezone and logs one warning per distinct problem.
+    """
+
+    def __init__(self, monitor: Monitor):
+        """Use ``monitor`` as the live source of settings-service values."""
+        self.monitor = monitor
+        self._last_warning: Optional[str] = None
+
+    def _warn_once(self, message: str) -> None:
+        """Log a resolver fallback cause once, avoiding repeated loop noise."""
+        if message != self._last_warning:
+            log.warning("%s; using daemon local timezone for display", message)
+            self._last_warning = message
+
+    def resolve(self, config: Config):
+        """Return the display timezone selected by config and live GX settings.
+
+        The return value is passed only to :func:`describe_next_change`.
+        Fallbacks preserve a usable GUI label without affecting UTC timers.
+        """
+        if config.local_tz_override is not None:
+            self._last_warning = None
+            return local_tzinfo(config)
+
+        settings = next(
+            (service for service in self.monitor.services if isinstance(service, SettingsService)),
+            None,
+        )
+        timezone_name = settings.get_value("/Settings/System/TimeZone") if settings else None
+        if not isinstance(timezone_name, str) or not timezone_name:
+            self._warn_once("GX timezone setting is unavailable")
+            return local_tzinfo(config)
+
+        try:
+            resolved = ZoneInfo(timezone_name)
+        except ZoneInfoNotFoundError:
+            self._warn_once(f"GX timezone {timezone_name!r} is invalid")
+            return local_tzinfo(config)
+
+        self._last_warning = None
+        return resolved
 
 
 # --- AutoShore's own dbus service (GUI-visible switch) ----------------------
 
 class AutoShoreGuiService:
-    """Publishes com.victronenergy.switch.autoshore: an AutoShore
-    Enabled toggle and the force-fetch-next-day button.
+    """Publish the AutoShore Venus OS switch service and its status.
 
-    No connect/disconnect override here -- that's what the Multiplus's
-    own native switch panel (vebus Mode) is for. Disabling AutoShore
-    just means it stops touching Mode and steps back."""
+    The enabled toggle controls whether AutoShore may write VE.Bus ``/Mode``.
+    It is not a manual shore connect/disconnect control: the native VE.Bus
+    switch panel remains authoritative for that.  A disabled AutoShore steps
+    back and preserves the user's selected native mode.
+
+    The dormant force-fetch row is retained as implementation support for the
+    future GUI action, but is not registered until its GX layout is resolved.
+    """
 
     def __init__(self, bus: MessageBus, on_enabled, on_force_fetch):
+        """Store the D-Bus connection and callbacks invoked by GUI writes."""
         self.bus = bus
         self.on_enabled = on_enabled
         self.on_force_fetch = on_force_fetch
@@ -601,11 +851,13 @@ class AutoShoreGuiService:
 
     def _add_output(self, service: DbusService, channel: str, name: str,
                      output_type: int, onchange, status_text=None, state_text=None):
-        """Mirrors vendor/dbus-switch/dbus-switch.py's add_output(): the
-        Settings/* fields (especially ShowUIControl and ValidTypes) turn
-        out to be required for the GUI to render this as a live toggle
-        rather than a plain settings/nav entry -- confirmed by testing
-        without them first and getting an empty "Type" picker page."""
+        """Add one GX switch output with all metadata required for rendering.
+
+        This mirrors ``vendor/dbus-switch/dbus-switch.py``.  The ``Settings``
+        items, especially ``ShowUIControl`` and ``ValidTypes``, cause Venus OS
+        to render a working control instead of a settings-only navigation row.
+        The returned items let callers later update state, status, and label.
+        """
         path = f"/SwitchableOutput/{channel}/"
         state_item = IntegerItem(
             path + "State", 0, writeable=True, onchange=onchange, text=state_text)
@@ -625,6 +877,7 @@ class AutoShoreGuiService:
         return state_item, status_item, name_item
 
     async def register(self) -> None:
+        """Register the service identity and the enabled toggle on system D-Bus."""
         service = DbusService(self.bus, AUTOSHORE_SERVICE_NAME)
 
         service.add_item(TextItem("/Mgmt/ProcessName", "autoshore"))
@@ -656,11 +909,12 @@ class AutoShoreGuiService:
         self.service = service
 
     def set_status(self, enabled: bool, schedule_text: str) -> None:
-        """Syncs the toggle position (handles both user-initiated changes
-        and server-initiated ones, e.g. auto-disable on detected manual
-        mode change) and embeds the schedule outlook in the Name via one
-        newline -- trying a single line break this time instead of the
-        three-newline version that broke row layout."""
+        """Synchronize enabled state and show the next schedule line in the GUI.
+
+        Updates originate from user toggles, config reloads, and automatic
+        disable after a manual VE.Bus mode change.  The label uses one newline
+        because the GX row layout accepts this compact two-line form.
+        """
         assert self._enabled_item is not None, "register() not called yet"
         self._enabled_item.set_local_value(int(enabled))
         label = "AutoShore Enabled" if enabled else "AutoShore Disabled"
@@ -668,10 +922,12 @@ class AutoShoreGuiService:
         self._enabled_name_item.set_local_value(f"{schedule_text}\n{label}")
 
     def _on_enabled_changed(self, value: int) -> bool:
+        """Accept a GUI toggle write and forward its boolean state to ``main``."""
         self.on_enabled(bool(value))
         return True
 
     def _on_force_fetch_changed(self, value: int) -> bool:
+        """Handle the future momentary fetch button, then reset its state to zero."""
         if value:
             self.on_force_fetch()
         assert self._force_fetch_item is not None, "register() not called yet"
@@ -679,6 +935,7 @@ class AutoShoreGuiService:
         return True
 
     def publish_status(self, connected: bool, reason: str) -> None:
+        """Publish current shore-state status text without changing the toggle."""
         self._last_reason = reason
         assert self._status_item is not None, "register() not called yet"
         self._status_item.set_local_value(int(connected))
@@ -687,10 +944,22 @@ class AutoShoreGuiService:
 # --- Control loop (SG2 in docs/workflow.md) ---------------------------------
 
 class ControlLoop:
-    def __init__(self, config: Config, monitor: Monitor, gui: AutoShoreGuiService):
+    """Apply AutoShore's price, SoC, shore-presence, and manual-mode policy.
+
+    The loop waits for D-Bus changes or the next meaningful price transition,
+    then evaluates the SG2 decision tree from ``docs/workflow.md``.  It keeps
+    an expected VE.Bus mode to distinguish its own writes from a user's native
+    mode change.  A detected user change disables AutoShore rather than
+    fighting the native GX control.
+    """
+
+    def __init__(self, config: Config, monitor: Monitor, gui: AutoShoreGuiService,
+                 timezone_resolver=None):
+        """Create a control loop using the active config, D-Bus monitor, and GUI."""
         self.config = config
         self.monitor = monitor
         self.gui = gui
+        self.timezone_resolver = timezone_resolver
         self.enabled = config.global_enable
         # The Mode value we expect while AutoShore is enabled.  It is seeded
         # from the device on activation, then updated whenever we write Mode.
@@ -699,12 +968,20 @@ class ControlLoop:
         self._wake = asyncio.Event()
 
     def on_dbus_change(self, service, values) -> None:
-        """Monitor callback: wake the loop for immediate re-evaluation."""
+        """Wake the loop after any monitored item change.
+
+        ``service`` and ``values`` are supplied by aiovelib and are not read
+        here.  The loop performs a fresh, consistent read of all needed paths.
+        """
         self._wake.set()
 
     def set_enabled(self, value: bool) -> None:
-        """Live toggle from the GUI -- overrides config.global_enable at
-        runtime without touching the config file."""
+        """Set the GUI runtime override without rewriting the config file.
+
+        Disabling clears the expected-mode baseline because native changes are
+        the user's responsibility while AutoShore is inactive.  Re-enabling
+        will capture a fresh VE.Bus baseline before judging manual changes.
+        """
         self.enabled = value
         if not value:
             # Native mode changes while disabled belong to the user.  Capture
@@ -713,7 +990,12 @@ class ControlLoop:
         self._wake.set()
 
     def apply_config(self, previous: Config, replacement: Config) -> None:
-        """Applies a validated configuration file replacement immediately."""
+        """Replace control settings after :class:`ConfigManager` validation.
+
+        A changed file-level ``Global_Enable`` resets the runtime toggle to the
+        requested value.  Other file edits preserve a temporary GUI override
+        and only wake the loop to apply the new thresholds or offsets.
+        """
         self.config = replacement
         # The GUI toggle is a temporary runtime override until GUI edits are
         # written to disk. Do not discard it for an unrelated file edit.
@@ -723,13 +1005,24 @@ class ControlLoop:
             self._wake.set()
 
     def _find_service(self, cls):
+        """Return the first monitored service of ``cls``, or ``None`` if absent."""
         for service in self.monitor.services:
             if isinstance(service, cls):
                 return service
         return None
 
+    def _describe_next_change(self) -> str:
+        """Render the shared next-change label using the current display timezone."""
+        display_tz = (
+            self.timezone_resolver.resolve(self.config)
+            if self.timezone_resolver is not None
+            else None
+        )
+        return describe_next_change(self.config, display_tz)
+
     @staticmethod
     def _valid_soc(value) -> bool:
+        """Return whether ``value`` is a numeric, finite battery percentage."""
         return (
             isinstance(value, (int, float))
             and not isinstance(value, bool)
@@ -738,7 +1031,12 @@ class ControlLoop:
         )
 
     def _external_battery_services(self) -> list[BatteryService]:
-        """Available external shunts, ordered by their dynamic ttyS name."""
+        """Return connected external ttyS battery sources in stable name order.
+
+        Sorting gives deterministic source selection when multiple qualifying
+        shunts appear.  A service with ``/Connected == 0`` is ignored even if
+        it still exposes a stale ``/Soc`` value.
+        """
         services = []
         for service in self.monitor.services:
             if not isinstance(service, BatteryService):
@@ -749,6 +1047,13 @@ class ControlLoop:
         return sorted(services, key=lambda service: service.name)
 
     def _read_soc(self, vebus: VebusService) -> Optional[float]:
+        """Choose a valid SoC source and log only when that source changes.
+
+        When external auto-selection is enabled, the first valid connected
+        ttyS battery service wins.  VE.Bus ``/Soc`` is always the fallback.
+        ``None`` means no safe source is available, so the control loop must
+        avoid a price-and-SoC decision for this cycle.
+        """
         source_name: Optional[str] = None
         soc: Optional[float] = None
 
@@ -776,15 +1081,21 @@ class ControlLoop:
 
     @staticmethod
     def _shore_in_use(mode: Optional[int]) -> bool:
+        """Map VE.Bus modes to the GUI's connected-shore boolean."""
         return mode in (VEBUS_MODE_CHARGER_ONLY, VEBUS_MODE_ON)
 
     async def _set_mode(self, vebus, value: int) -> None:
+        """Write a VE.Bus mode and record it as AutoShore's expected value."""
         await vebus.set_value("/Mode", value)
         self._expected_mode = value
 
     async def run(self) -> None:
-        """Waits on either a dbus-change event or a timer to the next
-        price-slot boundary, then calls evaluate_and_act()."""
+        """Evaluate once per D-Bus event or upcoming price transition.
+
+        The timer is derived from cached UTC slot boundaries.  A one-minute
+        fallback is used while no cache can supply a precise boundary, allowing
+        recovery after price data arrives without a D-Bus event.
+        """
         while True:
             await self.evaluate_and_act()
             timeout = max(0.0, (self.next_wake_time() - datetime.now(timezone.utc)).total_seconds())
@@ -795,23 +1106,32 @@ class ControlLoop:
             self._wake.clear()
 
     async def evaluate_and_act(self) -> None:
-        """Single source of truth: the SG2 decision tree from
-        docs/workflow.md (enabled -> collision check -> shore presence ->
-        manual vebus mode -> price/SOC thresholds).
+        """Evaluate the SG2 decision tree and always refresh the GUI label.
 
-        No manual connect/disconnect override branch here -- when
-        disabled, AutoShore simply stops touching Mode at all and steps
-        back for the Multiplus's own native switch panel."""
+        Order is enabled state, manual-mode collision protection, shore
+        presence, native VE.Bus modes, price availability, then price and SoC
+        thresholds.  There is no manual connect/disconnect branch: disabled
+        AutoShore stops touching VE.Bus mode and leaves the native panel in
+        control.  The ``finally`` block publishes the final enabled state even
+        when the collision check disables AutoShore during evaluation.
+        """
         try:
             await self._evaluate_and_act()
         finally:
             # In a finally so it reflects self.enabled's final value for
             # this cycle even if the collision check below flipped it.
-            schedule_text = describe_next_change(self.config)
+            schedule_text = self._describe_next_change()
             self.gui.set_status(self.enabled, schedule_text)
             log.debug(schedule_text)
 
     async def _evaluate_and_act(self) -> None:
+        """Perform the policy decision without the GUI schedule-label cleanup.
+
+        Missing VE.Bus, shore power, prices, or valid SoC each take a safe
+        early return.  No price data actively selects Inverter Only when
+        possible; missing SoC does not change mode because the threshold
+        decision cannot be made safely.
+        """
         vebus = self._find_service(VebusService)
         if vebus is None:
             self.gui.publish_status(connected=False, reason="waiting for VE.Bus device")
@@ -849,6 +1169,7 @@ class ControlLoop:
             return
 
         async def default_disconnect() -> None:
+            """Select Inverter Only for missing price data and report the reason."""
             if mode != VEBUS_MODE_INVERTER_ONLY:
                 log.info("Disconnecting shore power (no price data available)")
                 await self._set_mode(vebus, VEBUS_MODE_INVERTER_ONLY)
@@ -902,9 +1223,12 @@ class ControlLoop:
             self.gui.publish_status(connected=self._shore_in_use(mode), reason="no change")
 
     def next_wake_time(self) -> datetime:
-        """Next price-slot boundary. Falls back to a short poll if
-        there's no cached data to compute one from (e.g. just after
-        midnight, before today's file is loadable, or no data at all)."""
+        """Return the next offset-adjusted price boundary in UTC.
+
+        Falls back to a one-minute poll when the cache cannot reveal one, such
+        as just after midnight before today's data is loadable.  It does not
+        use GUI timezone conversion because wake timing is always UTC.
+        """
         now = datetime.now(timezone.utc)
         future = [t for t, _ in upcoming_boundaries(self.config) if t > now]
         if future:
@@ -915,6 +1239,13 @@ class ControlLoop:
 # --- entrypoint --------------------------------------------------------------
 
 async def main() -> None:
+    """Start all services and run until the system D-Bus connection closes.
+
+    This is the composition root: it validates configuration, creates the GX
+    D-Bus service and monitor, connects callbacks between GUI/config events
+    and the two loops, then runs scheduler, controller, config watcher, and
+    D-Bus lifetime wait concurrently.
+    """
     logging.basicConfig(level=logging.INFO)
 
     config_manager = load_initial_config(CONFIG_PATH)
@@ -932,22 +1263,27 @@ async def main() -> None:
     scheduler: Optional[PriceScheduler] = None
 
     def on_enabled(value):
+        """Forward a GUI enabled-toggle write after the loop has been created."""
         assert control_loop is not None
         control_loop.set_enabled(value)
 
     def on_force_fetch():
+        """Launch the optional GUI next-day fetch without blocking a D-Bus write."""
         assert scheduler is not None
         asyncio.create_task(scheduler.force_fetch_next_day())
 
     def on_dbus_change(service, values):
+        """Forward an aiovelib item update to the controller when it is ready."""
         if control_loop is not None:
             control_loop.on_dbus_change(service, values)
 
     def on_monitor_service_changed(service):
+        """Treat a monitored service arrival or removal like a control update."""
         if control_loop is not None:
             control_loop.on_dbus_change(service, {})
 
     def on_config_changed(previous: Config, replacement: Config):
+        """Apply each validated config snapshot to both long-running loops."""
         assert control_loop is not None
         assert scheduler is not None
         control_loop.apply_config(previous, replacement)
@@ -962,10 +1298,14 @@ async def main() -> None:
         servicesChanged=on_monitor_service_changed,
     )
 
+    timezone_resolver = DeviceTimezoneResolver(monitor)
     client = NordPoolClient(config.nordpool_zone, config.nordpool_currency)
-    scheduler = PriceScheduler(config, client)
-    control_loop = ControlLoop(config, monitor, gui)
-    gui.set_status(config.global_enable, describe_next_change(config))
+    scheduler = PriceScheduler(config, client, timezone_resolver)
+    control_loop = ControlLoop(config, monitor, gui, timezone_resolver)
+    gui.set_status(
+        config.global_enable,
+        describe_next_change(config, timezone_resolver.resolve(config)),
+    )
 
     log.info("AutoShore starting -- zone=%s currency=%s threshold=%s enabled=%s",
               config.nordpool_zone, config.nordpool_currency,
