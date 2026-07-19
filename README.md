@@ -4,7 +4,7 @@ AutoShore is a local control daemon for Victron GX devices running Venus OS. It 
 
 The daemon runs on the GX device, reads Victron D-Bus services, and changes the VE.Bus mode between **On** and **Inverter Only**. It is intended for installations where charging from shore power should occur during lower-priced periods while respecting configured SoC limits.
 
-Current version: `0.2.1`
+Current version: `0.2.4`
 
 > [!WARNING]
 > AutoShore changes the operating mode of a VE.Bus inverter/charger. Review the decision rules, configure safe SoC limits, and confirm that no other automation is responsible for the same VE.Bus mode. Test the installation while you can supervise it locally.
@@ -101,6 +101,24 @@ The daemon validates its configuration at startup, then checks `/data/autoshore/
 
 The installer creates `/data/autoshore`, copies the daemon and version file, creates the service runners, adds a persistent `/data/rc.local` startup entry without overwriting existing content, and enables `/service/autoshore`.
 
+### Uninstallation
+
+Run a dry run first to inspect the exact remote changes:
+
+```sh
+./uninstall.sh --dry-run
+```
+
+The uninstaller verifies the GX identity and accepts only the AutoShore paths
+created by this installer. It removes the exact AutoShore entry from
+`/data/rc.local`, stops and unlinks `/service/autoshore`, and deletes
+`/data/autoshore`, including the active configuration and price caches.
+
+Use `--keep-data` to retain `/data/autoshore`, or `--purge-logs` to also delete
+`/var/log/autoshore`. The latter is not removed by default so logs remain
+available for diagnosis. `--force` accepts the displayed removal plan but never
+overrides the ownership checks.
+
 ### Installer options
 
 ```text
@@ -111,6 +129,19 @@ The installer creates `/data/autoshore`, copies the daemon and version file, cre
       --key PATH             SSH private key path. Otherwise choose password or key interactively.
       --non-interactive      Skip the prerequisites text and confirmation.
       --force                Skip reinstall and configuration prompts, and overwrite configuration.
+```
+
+```text
+./uninstall.sh [options]
+
+  -h, --help                 Show help.
+      --address ADDRESS      GX device IPv4 address or .local hostname.
+      --key PATH             SSH private key path. Otherwise choose password or key interactively.
+      --non-interactive      Do not prompt; requires --address and uses --key or SSH agent.
+      --force                Accept the approved removal plan without prompting.
+      --dry-run              Inspect the GX device and print planned changes only.
+      --keep-data            Keep /data/autoshore, including configuration and price caches.
+      --purge-logs           Also remove /var/log/autoshore after confirmation.
 ```
 
 For example:
@@ -150,6 +181,7 @@ python3 -m unittest discover -s tests -v
 | [`src/autoshore.py`](src/autoshore.py) | GX-resident daemon and control logic. |
 | [`config/autoshore.conf`](config/autoshore.conf) | Default deployment configuration. |
 | [`install.sh`](install.sh) | Remote installer for a GX device. |
+| [`uninstall.sh`](uninstall.sh) | Guarded remote uninstaller for a GX device. |
 | [`tests/`](tests) | Installer tests and daemon test scaffold. |
 
 ## License

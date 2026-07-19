@@ -1,8 +1,19 @@
 # Changelog
 
-## 0.2.1 - Initial git tracked version
+## 0.2.4 - Guarded GX uninstaller
 
-- Initial tracked version, no data to show.
+- Added `uninstall.sh` with a GX identity check, remote ownership validation,
+  dry-run mode, and guarded runit cleanup.
+- The uninstaller removes only AutoShore's exact `rc.local` entry and service
+  symlink, deletes `/data/autoshore` by default, and offers `--keep-data` and
+  `--purge-logs` safeguards.
+
+## 0.2.3 - GX timezone schedule display
+
+- Format GUI schedule labels using the GX D-Bus timezone setting, including
+  daylight saving time, while leaving all Nord Pool fetch scheduling in UTC.
+- Added comprehensive in-source documentation for configuration, scheduling,
+  price caching, GX D-Bus services, GUI behavior, and control decisions.
 
 ## 0.2.2 - Config hardening, External SoC detection
 
@@ -16,9 +27,6 @@
 - Added configuration, cache, and SoC-source runtime tests that run without
   GX D-Bus libraries.
 
-## 0.2.3 - GX timezone schedule display
+## 0.2.1 - Initial git tracked version
 
-- Format GUI schedule labels using the GX D-Bus timezone setting, including
-  daylight saving time, while leaving all Nord Pool fetch scheduling in UTC.
-- Added comprehensive in-source documentation for configuration, scheduling,
-  price caching, GX D-Bus services, GUI behavior, and control decisions.
+- Initial tracked version, no data to show.
