@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 """Control shore power on a Victron GX device from Nord Pool prices.
 
 AutoShore is a long-running Venus OS daemon.  It reads a required text
@@ -84,6 +86,8 @@ NORDPOOL_ZONES = {
     "SE1", "SE2", "SE3", "SE4", "BG", "TEL", "SYS",
 }
 NORDPOOL_CURRENCIES = {"DKK", "EUR", "NOK", "PLN", "RON", "SEK"}
+CONNECTION_LOGICS = {"Threshold", "Best"}
+BEST_OF_LATE_BEHAVIORS = {"Recalculate", "Keep"}
 
 
 class ConfigError(Exception):
@@ -216,6 +220,11 @@ def _parse_use_external_battery_soc(raw: str) -> bool:
     raise ConfigError(f"expected Auto/False, got {raw!r}")
 
 
+def _parse_best_of_hours(raw: str) -> int:
+    """Parse the required whole-hour daily charging target for Best mode."""
+    return _clamp(_parse_int(raw, "a Best Of mode hour count"), 1, 24)
+
+
 @dataclass(frozen=True)
 class Config:
     """Validated immutable snapshot of ``autoshore.conf``.
@@ -224,12 +233,16 @@ class Config:
     a whole object on a successful reload prevents either loop from seeing a
     partially parsed configuration.
 
+    ``connection_logic`` selects threshold or daily cheapest-slot operation.
     ``nordpool_query_time_utc`` is minutes after UTC midnight.  The two price
     offsets are seconds before a future slot boundary.  ``local_tz_override``
     is only a display override and never affects UTC fetch scheduling.
     """
     global_enable: bool
     use_external_battery_soc: bool
+    connection_logic: str
+    best_of_mode_number_of_hours: int
+    best_of_mode_late_behavior: str
     soc_connect_under: float
     soc_disconnect_over: float
     nordpool_query_time_utc: int  # minutes since midnight UTC
@@ -276,6 +289,13 @@ class Config:
             global_enable=_parse_bool(get("Global_Enable")),
             use_external_battery_soc=_parse_use_external_battery_soc(
                 get("Use_External_Battery_Soc")),
+            connection_logic=_parse_choice(
+                get("Connection_Logic"), CONNECTION_LOGICS, "Connection_Logic"),
+            best_of_mode_number_of_hours=_parse_best_of_hours(
+                get("Best_Of_Mode_Number_Of_Hours")),
+            best_of_mode_late_behavior=_parse_choice(
+                get("Best_Of_Mode_Late_Behavior"), BEST_OF_LATE_BEHAVIORS,
+                "Best_Of_Mode_Late_Behavior"),
             soc_connect_under=_parse_percentage(get("SoC_Percentage_Connect_Under")),
             soc_disconnect_over=_parse_percentage(get("SoC_Percentage_Disconnect_Over")),
             nordpool_query_time_utc=_parse_time_utc(get("Nord_Pool_Query_Time_UTC")),
@@ -469,7 +489,7 @@ def save_prices(target_date: date, slots: list[dict], config: Config) -> None:
     path.write_text(json.dumps(slots, indent=2), encoding="utf-8")
 
 
-def price_for(slots: list[dict], at: datetime) -> Optional[float]:
+def slot_for(slots: list[dict], at: datetime) -> Optional[dict]:
     """Return the price slot covering timezone-aware ``at``, if any.
 
     Nord Pool timestamps include their UTC offsets.  Callers must therefore
@@ -480,46 +500,150 @@ def price_for(slots: list[dict], at: datetime) -> Optional[float]:
         start = datetime.fromisoformat(slot["start"])
         end = datetime.fromisoformat(slot["end"])
         if start <= at < end:
-            return slot["price"]
+            return slot
     return None
 
 
+def price_for(slots: list[dict], at: datetime) -> Optional[float]:
+    """Return the price in the slot covering ``at``, if any."""
+    slot = slot_for(slots, at)
+    return slot["price"] if slot is not None else None
+
+
+def cached_delivery_slot_for(
+        at: datetime, config: Config) -> Optional[tuple[date, list[dict], dict]]:
+    """Return the cached delivery day and slot containing ``at``.
+
+    Nord Pool cache filenames identify API delivery dates, while price slots
+    identify absolute instants with UTC offsets.  In a delivery area east of
+    UTC, local midnight occurs before UTC midnight: the new delivery day's
+    first slot is therefore stored in tomorrow's UTC-named cache file.  Check
+    the adjacent cache dates and select by the slot interval, rather than
+    assuming a cache filename matches ``at.date()``.
+    """
+    for target_date in (
+        at.date() - timedelta(days=1),
+        at.date(),
+        at.date() + timedelta(days=1),
+    ):
+        slots = load_cached_prices(target_date, config)
+        if slots is None:
+            continue
+        slot = slot_for(slots, at)
+        if slot is not None:
+            return target_date, slots, slot
+    return None
+
+
+def cached_price_for(at: datetime, config: Config) -> Optional[float]:
+    """Return the cached price slot containing ``at``, regardless of UTC date."""
+    cached = cached_delivery_slot_for(at, config)
+    return cached[2]["price"] if cached is not None else None
+
+
+def best_of_slot_starts(slots: list[dict], count: int) -> set[str]:
+    """Select ``count`` cheapest 15-minute slots, breaking ties by start time."""
+    return {
+        slot["start"]
+        for slot in sorted(slots, key=lambda slot: (slot["price"], slot["start"]))[:count]
+    }
+
+
+def late_best_of_slot_starts(
+        slots: list[dict], planned: set[str], at: datetime,
+        late_behavior: str) -> set[str]:
+    """Replan one late selected slot, retaining the useful original plan.
+
+    A delay of three minutes or less follows the original schedule.  A delay
+    beyond three minutes honors ``Recalculate`` unless the day lacks enough
+    unstarted slots to satisfy the remaining plan.  At fourteen minutes or
+    later recalculation is forced, but the same guard still prevents a useless
+    replan; in that case the nearly expired current slot is quietly dropped.
+    """
+    current = slot_for(slots, at)
+    if current is None or current["start"] not in planned:
+        return planned
+
+    late_seconds = (at - datetime.fromisoformat(current["start"])).total_seconds()
+    if late_seconds <= 3 * 60:
+        return planned
+
+    force_recalculate = late_seconds >= 14 * 60
+    if late_behavior != "Recalculate" and not force_recalculate:
+        return planned
+
+    remaining_planned = {
+        start for start in planned if start >= current["start"]
+    }
+    unstarted = [
+        slot for slot in slots
+        if datetime.fromisoformat(slot["start"]) > at
+    ]
+    if len(unstarted) >= len(remaining_planned):
+        return best_of_slot_starts(unstarted, len(remaining_planned))
+
+    if force_recalculate:
+        return planned - {current["start"]}
+    return planned
+
+
+def best_of_selected_starts(
+        config: Config, plans: Optional[dict[date, set[str]]] = None) -> set[str]:
+    """Return Best-mode selections for cached delivery dates near the present."""
+    today = datetime.now(timezone.utc).date()
+    selected: set[str] = set()
+    for target_date in (today - timedelta(days=1), today, today + timedelta(days=1)):
+        slots = load_cached_prices(target_date, config)
+        if slots is None:
+            continue
+        selected.update(
+            plans[target_date] if plans is not None and target_date in plans
+            else best_of_slot_starts(slots, config.best_of_mode_number_of_hours * 4)
+        )
+    return selected
+
+
 def merged_upcoming_slots(config: Config) -> list[dict]:
-    """Return a chronological, de-duplicated horizon of today and tomorrow.
+    """Return a chronological, de-duplicated horizon around the UTC date.
 
     Nord Pool day responses overlap near their delivery-day edges.  The slot
     start timestamp is therefore used as the identity key before sorting.
     This shared horizon feeds both control wake times and GUI predictions.
     """
     today = datetime.now(timezone.utc).date()
-    tomorrow = today + timedelta(days=1)
     merged: dict[str, dict] = {}
-    for d in (today, tomorrow):
+    for d in (today - timedelta(days=1), today, today + timedelta(days=1)):
         for slot in load_cached_prices(d, config) or []:
             merged[slot["start"]] = slot
     return sorted(merged.values(), key=lambda s: s["start"])
 
 
-def upcoming_boundaries(config: Config) -> list[tuple[datetime, str]]:
-    """Return upcoming price-threshold transitions and their action names.
+def upcoming_boundaries(
+        config: Config, best_of_plans: Optional[dict[date, set[str]]] = None
+        ) -> list[tuple[datetime, str]]:
+    """Return upcoming control-plan transitions and their action names.
 
-    A boundary exists only when adjacent slots change from cheap to expensive
-    or the reverse.  The returned timestamp incorporates the relevant
-    before-boundary offset, letting the control loop wake early.  State of
-    charge is not predictable, so these are price-only possible actions, not
-    guarantees that the final SoC rule will switch VE.Bus mode.
+    Threshold mode changes state when price crosses the configured limit.
+    Best mode changes state when an adjacent slot enters or leaves that day's
+    preselected cheapest set.  The returned timestamp incorporates the
+    relevant before-boundary offset.  State of charge remains a runtime check.
     """
     slots = merged_upcoming_slots(config)
     threshold = config.nordpool_price_threshold
+    selected = best_of_selected_starts(config, best_of_plans)
 
     boundaries = []
     for prev, curr in zip(slots, slots[1:]):
-        prev_cheap = prev["price"] < threshold
-        curr_cheap = curr["price"] < threshold
-        if prev_cheap == curr_cheap:
+        if config.connection_logic == "Best":
+            prev_active = prev["start"] in selected
+            curr_active = curr["start"] in selected
+        else:
+            prev_active = prev["price"] < threshold
+            curr_active = curr["price"] < threshold
+        if prev_active == curr_active:
             continue
         at = datetime.fromisoformat(curr["start"])
-        if curr_cheap:
+        if curr_active:
             boundaries.append((at - timedelta(seconds=config.connect_before_offset), "connect"))
         else:
             boundaries.append((at - timedelta(seconds=config.disconnect_before_offset), "disconnect"))
@@ -538,7 +662,9 @@ def local_tzinfo(config: Config):
     return datetime.now().astimezone().tzinfo
 
 
-def describe_next_change(config: Config, display_tz=None) -> str:
+def describe_next_change(
+        config: Config, display_tz=None,
+        best_of_plans: Optional[dict[date, set[str]]] = None) -> str:
     """Build the GUI and log label for the next price-driven transition.
 
     ``display_tz`` changes only the human-readable clock value.  Boundary
@@ -546,7 +672,8 @@ def describe_next_change(config: Config, display_tz=None) -> str:
     is in the cached horizon, name the day for which data was considered.
     """
     now = datetime.now(timezone.utc)
-    future = sorted(b for b in upcoming_boundaries(config) if b[0] > now)
+    future = sorted(
+        b for b in upcoming_boundaries(config, best_of_plans) if b[0] > now)
     if future:
         when, kind = future[0]
         offset = (
@@ -966,6 +1093,8 @@ class ControlLoop:
         self._expected_mode: Optional[int] = None
         self._soc_source_name: Optional[str] = None
         self._wake = asyncio.Event()
+        self._best_of_plans: dict[date, set[str]] = {}
+        self._best_of_late_check_pending = True
 
     def on_dbus_change(self, service, values) -> None:
         """Wake the loop after any monitored item change.
@@ -997,6 +1126,15 @@ class ControlLoop:
         and only wake the loop to apply the new thresholds or offsets.
         """
         self.config = replacement
+        if (
+            previous.connection_logic != replacement.connection_logic
+            or previous.best_of_mode_number_of_hours
+            != replacement.best_of_mode_number_of_hours
+            or previous.best_of_mode_late_behavior
+            != replacement.best_of_mode_late_behavior
+        ):
+            self._best_of_plans.clear()
+            self._best_of_late_check_pending = True
         # The GUI toggle is a temporary runtime override until GUI edits are
         # written to disk. Do not discard it for an unrelated file edit.
         if previous.global_enable != replacement.global_enable:
@@ -1018,7 +1156,62 @@ class ControlLoop:
             if self.timezone_resolver is not None
             else None
         )
-        return describe_next_change(self.config, display_tz)
+        return describe_next_change(self.config, display_tz, self._best_of_plans)
+
+    def _best_of_plan(
+            self, target_date: date, slots: list[dict], now: datetime,
+            check_late: bool) -> set[str]:
+        """Return the delivery-day Best plan, applying one startup late check."""
+        plan = self._best_of_plans.get(target_date)
+        if plan is None:
+            plan = best_of_slot_starts(slots, self.config.best_of_mode_number_of_hours * 4)
+            self._best_of_plans[target_date] = plan
+
+        if check_late and self._best_of_late_check_pending:
+            self._best_of_plans[target_date] = late_best_of_slot_starts(
+                slots, plan, now, self.config.best_of_mode_late_behavior)
+            self._best_of_late_check_pending = False
+        return self._best_of_plans[target_date]
+
+    def _slot_connection_state(
+            self, at: datetime, check_late: bool = False) -> Optional[tuple[bool, dict]]:
+        """Return whether the delivery slot at ``at`` belongs to the active plan."""
+        cached = cached_delivery_slot_for(at, self.config)
+        if cached is None:
+            return None
+        target_date, slots, slot = cached
+        if self.config.connection_logic == "Best":
+            plan = self._best_of_plan(target_date, slots, at, check_late)
+            return slot["start"] in plan, slot
+        return slot["price"] < self.config.nordpool_price_threshold, slot
+
+    def _connection_state_at(self, now: datetime) -> Optional[tuple[bool, dict]]:
+        """Apply connect and disconnect lead times without conflicting signals."""
+        current = self._slot_connection_state(now, check_late=True)
+        if current is None:
+            return None
+
+        current_active, current_slot = current
+        boundary = datetime.fromisoformat(current_slot["end"])
+        next_slot = self._slot_connection_state(boundary)
+        if next_slot is None:
+            return current
+
+        next_active, next_price_slot = next_slot
+        seconds_to_boundary = (boundary - now).total_seconds()
+        if (
+            not current_active
+            and next_active
+            and seconds_to_boundary <= self.config.connect_before_offset
+        ):
+            return next_slot
+        if (
+            current_active
+            and not next_active
+            and seconds_to_boundary <= self.config.disconnect_before_offset
+        ):
+            return next_slot
+        return current
 
     @staticmethod
     def _valid_soc(value) -> bool:
@@ -1108,9 +1301,10 @@ class ControlLoop:
     async def evaluate_and_act(self) -> None:
         """Evaluate the SG2 decision tree and always refresh the GUI label.
 
-        Order is enabled state, manual-mode collision protection, shore
-        presence, native VE.Bus modes, price availability, then price and SoC
-        thresholds.  There is no manual connect/disconnect branch: disabled
+    Order is enabled state, manual-mode collision protection, shore
+    presence, native VE.Bus modes, price availability, then the selected
+    threshold or Best slot and SoC thresholds.  There is no manual
+    connect/disconnect branch: disabled
         AutoShore stops touching VE.Bus mode and leaves the native panel in
         control.  The ``finally`` block publishes the final enabled state even
         when the collision check disables AutoShore during evaluation.
@@ -1176,49 +1370,58 @@ class ControlLoop:
             self.gui.publish_status(connected=False, reason="no price data")
 
         now = datetime.now(timezone.utc)
-        slots = load_cached_prices(now.date(), self.config)
-        if not slots:
+        connection_state = self._connection_state_at(now)
+        if connection_state is None:
             await default_disconnect()
             return
-
-        price = price_for(slots, now)
-        if price is None:
-            await default_disconnect()
-            return
+        slot_active, price_slot = connection_state
+        price = price_slot["price"]
 
         soc = self._read_soc(vebus)
         if soc is None:
             self.gui.publish_status(connected=False, reason="waiting for battery SOC")
             return
-        connect_price = price_for(slots, now + timedelta(seconds=self.config.connect_before_offset))
-        disconnect_price = price_for(slots, now + timedelta(seconds=self.config.disconnect_before_offset))
 
         want_connect = (
-            connect_price is not None
-            and connect_price < self.config.nordpool_price_threshold
+            slot_active
             and soc < self.config.soc_connect_under)
         want_disconnect = (
-            disconnect_price is None
-            or disconnect_price >= self.config.nordpool_price_threshold
+            not slot_active
             or soc >= self.config.soc_disconnect_over)
 
         if want_connect and not want_disconnect:
             if mode != VEBUS_MODE_ON:
-                log.info(
-                    "Connecting shore power (price %s < threshold %s, SOC %s%% < %s%%)",
-                    price, self.config.nordpool_price_threshold,
-                    soc, self.config.soc_connect_under)
+                if self.config.connection_logic == "Best":
+                    log.info(
+                        "Connecting shore power (Best slot, price %s, SOC %s%% < %s%%)",
+                        price, soc, self.config.soc_connect_under)
+                else:
+                    log.info(
+                        "Connecting shore power (price %s < threshold %s, SOC %s%% < %s%%)",
+                        price, self.config.nordpool_price_threshold,
+                        soc, self.config.soc_connect_under)
                 await self._set_mode(vebus, VEBUS_MODE_ON)
-            self.gui.publish_status(
-                connected=True, reason=f"price {price} < threshold, SOC {soc}%")
+            reason = (
+                f"Best slot, price {price}, SOC {soc}%"
+                if self.config.connection_logic == "Best"
+                else f"price {price} < threshold, SOC {soc}%"
+            )
+            self.gui.publish_status(connected=True, reason=reason)
         elif want_disconnect:
             if mode != VEBUS_MODE_INVERTER_ONLY:
-                log.info(
-                    "Disconnecting shore power (price %s, threshold %s, SOC %s%%)",
-                    price, self.config.nordpool_price_threshold, soc)
+                if self.config.connection_logic == "Best":
+                    log.info("Disconnecting shore power (outside Best slot, SOC %s%%)", soc)
+                else:
+                    log.info(
+                        "Disconnecting shore power (price %s, threshold %s, SOC %s%%)",
+                        price, self.config.nordpool_price_threshold, soc)
                 await self._set_mode(vebus, VEBUS_MODE_INVERTER_ONLY)
-            self.gui.publish_status(
-                connected=False, reason=f"price {price} or SOC {soc}% over limit")
+            reason = (
+                f"outside Best slot or SOC {soc}% over limit"
+                if self.config.connection_logic == "Best"
+                else f"price {price} or SOC {soc}% over limit"
+            )
+            self.gui.publish_status(connected=False, reason=reason)
         else:
             self.gui.publish_status(connected=self._shore_in_use(mode), reason="no change")
 
@@ -1230,7 +1433,9 @@ class ControlLoop:
         use GUI timezone conversion because wake timing is always UTC.
         """
         now = datetime.now(timezone.utc)
-        future = [t for t, _ in upcoming_boundaries(self.config) if t > now]
+        future = [
+            t for t, _ in upcoming_boundaries(self.config, self._best_of_plans) if t > now
+        ]
         if future:
             return min(future)
         return now + timedelta(minutes=1)

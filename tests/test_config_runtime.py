@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 """Configuration loading and live-reload tests without GX D-Bus libraries."""
 from __future__ import annotations
 
@@ -17,6 +19,9 @@ SOURCE_PATH = PROJECT_ROOT / "src" / "autoshore.py"
 CONFIG_TEXT = """\
 Global_Enable: True
 Use_External_Battery_Soc: Auto
+Connection_Logic: Threshold
+Best_Of_Mode_Number_Of_Hours: 8
+Best_Of_Mode_Late_Behavior: Recalculate
 SoC_Percentage_Connect_Under: 80
 SoC_Percentage_Disconnect_Over: 90
 Nord_Pool_Query_Time_UTC: 1500
@@ -120,6 +125,27 @@ class ConfigRuntimeTest(unittest.TestCase):
             with self.assertRaisesRegex(autoshore.ConfigError, "Use_External_Battery_Soc"):
                 autoshore.Config.load(path)
 
+    def test_best_of_settings_are_required_and_validated(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            directory = Path(temp_dir)
+            missing = self.write_config(
+                directory, CONFIG_TEXT.replace("Connection_Logic: Threshold\n", ""))
+            with self.assertRaisesRegex(autoshore.ConfigError, "Connection_Logic"):
+                autoshore.Config.load(missing)
+
+            invalid = self.write_config(
+                directory,
+                CONFIG_TEXT.replace("Best_Of_Mode_Late_Behavior: Recalculate",
+                                    "Best_Of_Mode_Late_Behavior: Later"),
+            )
+            with self.assertRaisesRegex(autoshore.ConfigError, "Best_Of_Mode_Late_Behavior"):
+                autoshore.Config.load(invalid)
+
+            best = self.write_config(
+                directory, CONFIG_TEXT.replace("Connection_Logic: Threshold",
+                                               "Connection_Logic: Best"))
+            self.assertEqual(autoshore.Config.load(best).connection_logic, "Best")
+
     def test_invalid_startup_config_logs_and_exits_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "missing.conf"
@@ -169,6 +195,115 @@ class ConfigRuntimeTest(unittest.TestCase):
                     autoshore.price_cache_path(target, config),
                     autoshore.price_cache_path(target, alternate),
                 )
+
+    def test_cached_price_uses_new_delivery_day_at_norwegian_midnight(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = autoshore.Config.load(self.write_config(Path(temp_dir)))
+            summer_midnight = autoshore.datetime(
+                2026, 7, 25, 22, 0, tzinfo=autoshore.timezone.utc)
+            winter_midnight = autoshore.datetime(
+                2026, 1, 25, 23, 0, tzinfo=autoshore.timezone.utc)
+
+            with patch.object(autoshore, "DATA_DIR", Path(temp_dir) / "data"):
+                for midnight in (summer_midnight, winter_midnight):
+                    old_date = midnight.date()
+                    new_date = old_date + autoshore.timedelta(days=1)
+                    autoshore.save_prices(
+                        old_date,
+                        [{"start": (midnight - autoshore.timedelta(minutes=15)).isoformat(),
+                          "end": midnight.isoformat(), "price": 600}],
+                        config,
+                    )
+                    autoshore.save_prices(
+                        new_date,
+                        [{"start": midnight.isoformat(),
+                          "end": (midnight + autoshore.timedelta(minutes=15)).isoformat(),
+                          "price": 100}],
+                        config,
+                    )
+                    self.assertEqual(autoshore.cached_price_for(midnight, config), 100)
+
+    def test_best_of_selects_lowest_slots_with_stable_ties(self) -> None:
+        slots = [
+            {"start": "2026-07-17T00:00:00+00:00", "end": "2026-07-17T00:15:00+00:00", "price": 20},
+            {"start": "2026-07-17T00:15:00+00:00", "end": "2026-07-17T00:30:00+00:00", "price": 10},
+            {"start": "2026-07-17T00:30:00+00:00", "end": "2026-07-17T00:45:00+00:00", "price": 10},
+        ]
+        self.assertEqual(
+            autoshore.best_of_slot_starts(slots, 2),
+            {"2026-07-17T00:15:00+00:00", "2026-07-17T00:30:00+00:00"},
+        )
+
+    def test_best_of_handles_short_and_long_delivery_days(self) -> None:
+        start = autoshore.datetime(2026, 3, 29, tzinfo=autoshore.timezone.utc)
+
+        def day_slots(count):
+            return [
+                {
+                    "start": (start + autoshore.timedelta(minutes=15 * index)).isoformat(),
+                    "end": (start + autoshore.timedelta(minutes=15 * (index + 1))).isoformat(),
+                    "price": index,
+                }
+                for index in range(count)
+            ]
+
+        self.assertEqual(len(autoshore.best_of_slot_starts(day_slots(92), 96)), 92)
+        self.assertEqual(len(autoshore.best_of_slot_starts(day_slots(100), 96)), 96)
+
+    def test_late_best_of_recalculates_only_when_remaining_day_can_fit_plan(self) -> None:
+        start = autoshore.datetime(2026, 7, 17, tzinfo=autoshore.timezone.utc)
+        slots = [
+            {
+                "start": (start + autoshore.timedelta(minutes=15 * index)).isoformat(),
+                "end": (start + autoshore.timedelta(minutes=15 * (index + 1))).isoformat(),
+                "price": price,
+            }
+            for index, price in enumerate((10, 50, 40, 30, 20))
+        ]
+        planned = {slots[0]["start"], slots[1]["start"]}
+
+        self.assertEqual(
+            autoshore.late_best_of_slot_starts(
+                slots, planned, start + autoshore.timedelta(minutes=4), "Recalculate"),
+            {slots[3]["start"], slots[4]["start"]},
+        )
+        self.assertEqual(
+            autoshore.late_best_of_slot_starts(
+                slots, planned, start + autoshore.timedelta(minutes=4), "Keep"),
+            planned,
+        )
+
+        constrained = slots[:2]
+        self.assertEqual(
+            autoshore.late_best_of_slot_starts(
+                constrained, planned, start + autoshore.timedelta(minutes=14), "Keep"),
+            {slots[1]["start"]},
+        )
+
+    def test_best_of_enters_selected_slot_at_connect_lead_time(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = replace(
+                autoshore.Config.load(self.write_config(Path(temp_dir))),
+                connection_logic="Best",
+                best_of_mode_number_of_hours=1,
+            )
+            start = autoshore.datetime(2026, 7, 17, tzinfo=autoshore.timezone.utc)
+            slots = [
+                {
+                    "start": (start + autoshore.timedelta(minutes=15 * index)).isoformat(),
+                    "end": (start + autoshore.timedelta(minutes=15 * (index + 1))).isoformat(),
+                    "price": price,
+                }
+                for index, price in enumerate((100, 10, 20, 30, 40))
+            ]
+            with patch.object(autoshore, "DATA_DIR", Path(temp_dir) / "data"):
+                autoshore.save_prices(start.date(), slots, config)
+                control = autoshore.ControlLoop(config, monitor=object(), gui=object())
+                active, slot = control._connection_state_at(
+                    start + autoshore.timedelta(minutes=14, seconds=56))
+
+            self.assertTrue(active)
+            self.assertEqual(slot["start"], slots[1]["start"])
 
     def test_control_reload_keeps_gui_override_for_unrelated_file_edit(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 """Tests for the local AutoShore installer and uninstaller entry points.
 
 These tests exercise option parsing and early exits only. They never connect
@@ -109,6 +111,67 @@ class InstallerTest(unittest.TestCase):
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_keep_config_adds_missing_best_mode_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir)
+            remote_root = temp_path / "remote"
+            remote_config = remote_root / "autoshore" / "autoshore.conf"
+            remote_config.parent.mkdir(parents=True)
+            remote_config.write_text("Global_Enable: False\n", encoding="utf-8")
+            mock_ssh = temp_path / "ssh"
+            mock_ssh.write_text(
+                """#!/bin/sh
+remote_command=""
+for argument in "$@"; do
+  remote_command="$argument"
+done
+case " $* " in
+  *" -O check "*) exit 1 ;;
+  *" -MNf "*|*" -O exit "*) exit 0 ;;
+esac
+case "$remote_command" in
+  *"grep -Fq 'Victron Energy'"*) exit 0 ;;
+  *"if [ -f /data/autoshore/VERSION"*) printf 'present 0.2.5'; exit 0 ;;
+  *"CONFIG=/data/autoshore/autoshore.conf"*)
+    converted=$(printf '%s' "$remote_command" | sed "s|/data/autoshore|$REMOTE_ROOT/autoshore|g")
+    sh -c "$converted"
+    exit $? ;;
+  *"if [ -f /data/autoshore/autoshore.conf"*) printf 'present'; exit 0 ;;
+  *) cat >/dev/null; exit 0 ;;
+esac
+""",
+                encoding="utf-8",
+            )
+            mock_ssh.chmod(0o755)
+            environment = os.environ.copy()
+            environment["PATH"] = f"{temp_dir}{os.pathsep}{environment['PATH']}"
+            environment["REMOTE_ROOT"] = str(remote_root)
+            result = subprocess.run(
+                [
+                    "bash",
+                    str(INSTALL_SCRIPT),
+                    "--address",
+                    "192.168.1.50",
+                    "--key",
+                    "/dev/null",
+                    "--non-interactive",
+                ],
+                input="y\ny\n",
+                capture_output=True,
+                text=True,
+                check=False,
+                env=environment,
+            )
+
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("Added missing configuration settings", output)
+            merged = remote_config.read_text(encoding="utf-8")
+            self.assertIn("Global_Enable: False", merged)
+            self.assertIn("Connection_Logic: Threshold", merged)
+            self.assertIn("Best_Of_Mode_Number_Of_Hours: 8", merged)
+            self.assertIn("Best_Of_Mode_Late_Behavior: Recalculate", merged)
 
     def test_uninstall_script_exists(self) -> None:
         self.assertTrue(UNINSTALL_SCRIPT.is_file())

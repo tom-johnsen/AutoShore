@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.6 - Best-priced charging windows
+
+- Added `Connection_Logic: Best`, which selects the configured number of
+  lowest-priced 15-minute Nord Pool delivery slots each day.
+- Added guarded late-start replanning, preserving the remaining schedule when
+  too few delivery slots remain to make a useful replacement plan.
+- Preserve an installed configuration while adding missing Best-mode settings
+  during a keep-config installation.
+
+## 0.2.5 - Delivery-day midnight cache lookup
+
+- Select the price cache by its timestamped Nord Pool delivery slot rather
+  than assuming its delivery-date filename matches the current UTC date.
+- Fixed price transitions at local midnight for delivery areas east of UTC,
+  including Norway.
+
 ## 0.2.4 - Guarded GX uninstaller
 
 - Added `uninstall.sh` with a GX identity check, remote ownership validation,

@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
+
 set -e
 set -o pipefail
 
@@ -562,6 +564,26 @@ cat src/autoshore.py      | "${SSH[@]}" "cat > /data/autoshore/autoshore.py"   &
   || fail "could not copy autoshore.py to the device."
 if [[ "$CONFIG_ACTION" == "keep" ]]; then
   echo "Keeping the existing AutoShore configuration."
+  ADDED_CONFIG_KEYS="$(
+    awk -F: '
+      $1 == "Connection_Logic" ||
+      $1 == "Best_Of_Mode_Number_Of_Hours" ||
+      $1 == "Best_Of_Mode_Late_Behavior" { print }
+    ' config/autoshore.conf |
+      "${SSH[@]}" '
+CONFIG=/data/autoshore/autoshore.conf
+while IFS= read -r line; do
+  key=${line%%:*}
+  if ! grep -Eq "^[[:space:]]*$key[[:space:]]*:" "$CONFIG"; then
+    printf "%s\n" "$line" >> "$CONFIG"
+    printf "%s\n" "$key"
+  fi
+done
+'
+  )" || fail "could not add missing AutoShore configuration settings."
+  if [[ -n "$ADDED_CONFIG_KEYS" ]]; then
+    echo "Added missing configuration settings: ${ADDED_CONFIG_KEYS//$'\n'/, }."
+  fi
 else
   cat config/autoshore.conf | "${SSH[@]}" "cat > /data/autoshore/autoshore.conf" && ok \
     || fail "could not copy autoshore.conf to the device."

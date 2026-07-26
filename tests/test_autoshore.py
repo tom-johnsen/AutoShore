@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 """Skeleton tests for src/autoshore.py.
 
 The daemon imports Victron D-Bus libraries that are available on the GX device,

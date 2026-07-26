@@ -4,7 +4,7 @@ AutoShore is a local control daemon for Victron GX devices running Venus OS. It 
 
 The daemon runs on the GX device, reads Victron D-Bus services, and changes the VE.Bus mode between **On** and **Inverter Only**. It is intended for installations where charging from shore power should occur during lower-priced periods while respecting configured SoC limits.
 
-Current version: `0.2.4`
+Current version: `0.2.6`
 
 > [!WARNING]
 > AutoShore changes the operating mode of a VE.Bus inverter/charger. Review the decision rules, configure safe SoC limits, and confirm that no other automation is responsible for the same VE.Bus mode. Test the installation while you can supervise it locally.
@@ -56,7 +56,9 @@ The daemon only acts after it finds both required D-Bus services and detects sho
 
 When enabled, AutoShore remembers the VE.Bus mode it last observed or set. A later manual change through the native Victron control disables AutoShore so it does not fight the operator. Disabling AutoShore from its own UI also stops it from changing the VE.Bus mode.
 
-Price data is fetched at startup when absent, then the next day's data is requested daily at `Nord_Pool_Query_Time_UTC`. The daemon caches price files in `/data/autoshore/data`.
+Price data is fetched at startup when absent, then the next day's data is requested daily at `Nord_Pool_Query_Time_UTC`. The daemon caches price files in `/data/autoshore/data`, keyed by Nord Pool delivery date. Price decisions use each timestamped delivery slot, so local midnight is not tied to UTC midnight.
+
+`Connection_Logic: Threshold` uses the configured price limit. `Connection_Logic: Best` selects the requested number of cheapest 15-minute slots in each Nord Pool delivery day. SoC limits still prevent charging above the configured upper limit.
 
 ## Configuration
 
@@ -66,6 +68,9 @@ Edit [`config/autoshore.conf`](config/autoshore.conf) before the first installat
 | --- | --- | --- |
 | `Global_Enable` | `True` | Starts AutoShore enabled. Use `True` or `False` (case-insensitive). |
 | `Use_External_Battery_Soc` | `Auto` | Use a valid connected `com.victronenergy.battery.ttyS<n>` SoC source when available, otherwise use VE.Bus `/Soc`. Set `False` to always use VE.Bus `/Soc`. |
+| `Connection_Logic` | `Threshold` | `Threshold` uses the monetary limit. `Best` selects the cheapest daily 15-minute slots. |
+| `Best_Of_Mode_Number_Of_Hours` | `8` | Whole hours to charge in `Best` mode, from 1 through 24. |
+| `Best_Of_Mode_Late_Behavior` | `Recalculate` | More than three minutes into a planned slot, either recalculate remaining slots or keep the plan. At fourteen minutes, recalculation is forced unless too few slots remain. |
 | `SoC_Percentage_Connect_Under` | `80` | Connect only below this SoC percentage. Values are clamped to 0 through 100. |
 | `SoC_Percentage_Disconnect_Over` | `90` | Disconnect at or above this SoC percentage. Values are clamped to 0 through 100. |
 | `Nord_Pool_Query_Time_UTC` | `1500` | UTC time for the daily next-day price query, in `HHMM` form. |
