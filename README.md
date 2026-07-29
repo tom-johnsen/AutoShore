@@ -89,7 +89,7 @@ Missing, malformed, or unsupported configuration values prevent the daemon from 
 
 ### Changing an installed configuration
 
-The daemon validates its configuration at startup, then checks `/data/autoshore/autoshore.conf` for changes every two seconds. A valid manual edit takes effect without a restart. An invalid replacement is rejected with an error in the AutoShore log while the last valid configuration stays active. Changing the Nord Pool zone or currency starts fresh queries and uses a separate price-cache directory for that market. During an upgrade, the installer asks whether to keep the existing configuration.
+The daemon validates its configuration at startup, then checks `/data/autoshore/autoshore.conf` for changes every two seconds. A valid manual edit takes effect without a restart. An invalid replacement is rejected with an error in the AutoShore log while the last valid configuration stays active. Changing the Nord Pool zone or currency starts fresh queries and uses a separate price-cache directory for that market. During an upgrade, the installer asks whether to keep the existing configuration; if kept, it appends every setting missing from the shipped template without overwriting existing values.
 
 ## Installation
 

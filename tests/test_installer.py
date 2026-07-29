@@ -112,7 +112,7 @@ class InstallerTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_keep_config_adds_missing_best_mode_settings(self) -> None:
+    def test_keep_config_adds_every_missing_shipped_setting(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
             remote_root = temp_path / "remote"
@@ -172,6 +172,7 @@ esac
             self.assertIn("Connection_Logic: Threshold", merged)
             self.assertIn("Best_Of_Mode_Number_Of_Hours: 8", merged)
             self.assertIn("Best_Of_Mode_Late_Behavior: Recalculate", merged)
+            self.assertIn("Nord_Pool_Zone: NO3", merged)
 
     def test_uninstall_script_exists(self) -> None:
         self.assertTrue(UNINSTALL_SCRIPT.is_file())

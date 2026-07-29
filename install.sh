@@ -565,10 +565,9 @@ cat src/autoshore.py      | "${SSH[@]}" "cat > /data/autoshore/autoshore.py"   &
 if [[ "$CONFIG_ACTION" == "keep" ]]; then
   echo "Keeping the existing AutoShore configuration."
   ADDED_CONFIG_KEYS="$(
-    awk -F: '
-      $1 == "Connection_Logic" ||
-      $1 == "Best_Of_Mode_Number_Of_Hours" ||
-      $1 == "Best_Of_Mode_Late_Behavior" { print }
+    awk '
+      /^[[:space:]]*($|#)/ { next }
+      index($0, ":") { print }
     ' config/autoshore.conf |
       "${SSH[@]}" '
 CONFIG=/data/autoshore/autoshore.conf

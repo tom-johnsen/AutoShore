@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.7 - Generic kept-config migration
+
+- When an existing device configuration is kept, append every missing setting
+  from the shipped configuration template.
+
 ## 0.2.6 - Best-priced charging windows
 
 - Added `Connection_Logic: Best`, which selects the configured number of
